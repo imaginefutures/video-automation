@@ -620,8 +620,8 @@ function wireAssetSec(k) {
       if (assetAudio) assetAudio.pause();
       assetAudio = new Audio(`/api/assets/file?kind=${k.kind}&id=${x.id}`); assetAudio.play().catch(() => {});
     });
-    r.querySelector('[data-ren]').addEventListener('click', () => {
-      const name = prompt('이름', x.name);
+    r.querySelector('[data-ren]').addEventListener('click', async () => {
+      const name = await promptModal('이름', x.name);
       if (name && name.trim() && name.trim() !== x.name) assetPost('/api/assets/rename', { kind: k.kind, id: x.id, name: name.trim() });
     });
     r.querySelector('[data-del]').addEventListener('click', () => {
@@ -746,6 +746,26 @@ function confirmModal(message) {
     $('#modalYes').addEventListener('click', () => { hideModal(); resolve(true); });
   });
 }
+// 브라우저 prompt() 대신 - 맥 앱(Electron)에는 prompt()가 없다
+function promptModal(label, value) {
+  return new Promise((resolve) => {
+    showModal(`<p>${esc(label)}</p>
+      <input type="text" id="modalInput" style="width:100%;box-sizing:border-box" value="${esc(value)}">
+      <div style="display:flex;gap:8px;margin-top:14px">
+        <button id="modalNo">취소</button>
+        <button id="modalYes" class="primary">확인</button>
+      </div>`);
+    const input = $('#modalInput');
+    const done = (v) => { hideModal(); resolve(v); };
+    input.focus(); input.select();
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.isComposing) done(input.value);
+      if (e.key === 'Escape') done(null);
+    });
+    $('#modalNo').addEventListener('click', () => done(null));
+    $('#modalYes').addEventListener('click', () => done(input.value));
+  });
+}
 function makeDraggable(panel, handle) {
   handle.addEventListener('mousedown', (ev) => {
     if (ev.button !== 0) return;
@@ -791,7 +811,7 @@ function setupBodyHtml(data) {
     ? `<div class="row-line"><span>ffmpeg/ffprobe</span><span class="field-chip ok">설치됨</span></div>`
     : data.brew
       ? `<div class="row-line"><span>ffmpeg/ffprobe</span><button id="btnInstallFfmpeg">설치</button></div>`
-      : `<div class="row-line"><span>ffmpeg/ffprobe 없음 - <a href="https://brew.sh" target="_blank" rel="noopener">Homebrew</a> 설치 후 <b>터미널에서 홈 서버를 재시작</b>해주세요(브라우저 새로고침만으로는 반영 안 됨 - Ctrl+C 후 다시 실행)</span></div>`;
+      : `<div class="row-line"><span>ffmpeg/ffprobe 없음 - <a href="https://brew.sh" target="_blank" rel="noopener">Homebrew</a>를 먼저 설치해주세요. 설치한 뒤 환경설정을 다시 열면 설치 버튼이 생깁니다</span></div>`;
   const claudeRow = data.claude_installed
     ? claudeAccountRows(data)
     : `<div class="row-line"><span>Claude Code 없음 - <a href="https://claude.com/claude-code" target="_blank" rel="noopener">설치</a> 후 로그인</span><span class="field-chip missing">미설치</span></div>`;
