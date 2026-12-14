@@ -1,0 +1,32 @@
+{
+  "name": "video-cut-mac",
+  "productName": "Video Cut",
+  "version": "1.0.0",
+  "private": true,
+  "description": "video-cut 홈 화면 맥 앱",
+  "main": "main.cjs",
+  "scripts": {
+    "start": "electron .",
+    "build": "electron-builder --mac dir"
+  },
+  "devDependencies": {
+    "electron": "44.9.3",
+    "electron-builder": "26.18.0"
+  },
+  "build": {
+    "appId": "co.imaginefutures.video-cut",
+    "productName": "Video Cut",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "main.cjs",
+      "package.json"
+    ],
+    "mac": {
+      "icon": "build/icon.png",
+      "category": "public.app-category.video",
+      "identity": null
+    }
+  }
+}
