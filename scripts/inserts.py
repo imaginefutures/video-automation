@@ -471,7 +471,7 @@ class InsertStore:
         """빈 인서트만 만든다 - 형태·내용은 사용자가 오른쪽 패널에서 정하고 build로 만든다 (10-14 사용자 요청: 고르자마자 자동으로 만들지 않게)."""
         if wi_end < wi_start:
             wi_start, wi_end = wi_end, wi_start
-        text = "".join(w["text"] + " " for w in self.s.words[wi_start:wi_end + 1]).strip()
+        text = self._span_text(wi_start, wi_end)  # 잘린 말은 편집본에 없으니 빼고
         it = {"id": uuid.uuid4().hex[:8], "wi_start": wi_start, "wi_end": wi_end, "text": text, "origin": "manual",
               "status": "draft", "created_at": _now(), "updated_at": _now(),
               "decision": None, "form": None, "files": [], "candidates": [], "chosen": None, "error": None}

@@ -191,6 +191,7 @@ def encode(media: Path, start: float, dur: float, dest: Path, vbit: int, hw: boo
         time.sleep(0.2)
     reader.join(2)
     if proc.returncode:
+        part.unlink(missing_ok=True)
         raise subprocess.CalledProcessError(proc.returncode, "ffmpeg", stderr=b"".join(err_buf))
     part.rename(dest)
 
@@ -252,8 +253,9 @@ def export(folder: Path, progress: Callable[[int, int, str], None] | None = None
             items.append({"n": k + 1, "title": title, "duration": total, "mp4": f"{base}.mp4", "txt": f"{base}.txt", "srt": f"{base}.srt",
                           "intro": bool(intros[k]), "outro": bool(outro)})
             lines.append(f"{k + 1:2d}. {title}  ({fmt_len(seg['duration'])}, 원본 {fmt_clock(seg['start'])}~{fmt_clock(seg['end'])})")
-    except ExportCancelled:
-        # 중단 - 이번에 만든 조각과 지난 기록을 치워 화면이 없는 파일을 가리키지 않게 한다
+    except BaseException:
+        # 중단이든 실패(ffmpeg 오류·디스크 부족)든 - 지난 파일은 위에서 이미 지웠으니 이번에 만든 조각과 지난 기록을 치워
+        # 화면(내보낸 목록·zip)이 없는 파일을 가리키지 않게 한다
         for name in files:
             (out / name).unlink(missing_ok=True)
         (work / "export.json").unlink(missing_ok=True)

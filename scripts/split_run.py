@@ -60,12 +60,34 @@ def resolve_folder(arg: str) -> Path:
     return p.resolve()
 
 
+def _sentence_marks(work: Path) -> list | None:
+    p = work / "sentences.json"
+    if not p.exists():
+        return None
+    return [(s["start"], s["end"], s["text"]) for s in json.loads(p.read_text())["sentences"]]
+
+
+def _set_aside(p: Path) -> None:
+    """사용자가 만든 것(경계·제목·대본 수정, 인트로 후보)은 지우지 않고 옆에 둔다 - 직전 것 하나만 남는다."""
+    if p.exists():
+        p.replace(p.with_name(p.stem + ".before-redo" + p.suffix))
+
+
+def clear_for_redo(work: Path) -> list | None:
+    """--redo: 문장·구간 제안을 다시 만들기 전에 그 번호에 기대는 것을 치운다. 사용자가 고친 경계(split_decisions.json)는
+    새 제안보다 먼저 쓰이므로 옆에 두지 않으면 다시 만든 제안이 화면에 나오지 않는다. 경계 캐시(cut_refine.json)는
+    문장 번호가 열쇠라 지운다. 돌려주는 옛 문장 목록은 문장이 바뀌었는지 보는 데 쓴다 (바뀌었으면 인트로 후보도 옆에 둔다)."""
+    old = _sentence_marks(work)
+    _set_aside(work / "split_decisions.json")
+    for name in ("sentences.json", "segments.json", "cut_refine.json"):
+        (work / name).unlink(missing_ok=True)
+    return old
+
+
 def run(folder: Path, min_min: float | None, max_min: float | None, use_llm: bool, redo: bool) -> None:
     work = edit_dir(folder)
     min_min, max_min = load_options(work, min_min, max_min)
-    if redo:
-        for name in ("sentences.json", "segments.json"):
-            (work / name).unlink(missing_ok=True)
+    old_sents = clear_for_redo(work) if redo else None
 
     has_srt = (folder / SRT_NAME).exists()
     set_status(work, "running", "대본 준비")
@@ -89,6 +111,10 @@ def run(folder: Path, min_min: float | None, max_min: float | None, use_llm: boo
     else:
         from split_sentences import build
         build(folder)
+    if old_sents is not None and old_sents != _sentence_marks(work):
+        # 인트로 후보는 "시작-끝 문장 번호"가 열쇠라 문장이 바뀌면 다른 대목의 그림을 가리킨다
+        from split_intro import candidates_path
+        _set_aside(candidates_path(folder))
 
     set_status(work, "running", "구간 제안")
     print("== 4 구간 제안")
@@ -129,7 +155,8 @@ def main() -> None:
     ap.add_argument("--min-minutes", type=float, default=None, help="기본: 저장된 값 또는 3")
     ap.add_argument("--max-minutes", type=float, default=None, help="기본: 저장된 값 또는 10")
     ap.add_argument("--no-llm", action="store_true")
-    ap.add_argument("--redo", action="store_true", help="문장·구간 제안을 다시 만든다 (전사·음향 지도는 유지)")
+    ap.add_argument("--redo", action="store_true",
+                    help="문장·구간 제안을 다시 만든다 (전사·음향 지도는 유지, 고친 경계는 split_decisions.before-redo.json으로)")
     args = ap.parse_args()
     folder = resolve_folder(args.folder)
     try:
