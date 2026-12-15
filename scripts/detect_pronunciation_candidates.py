@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import difflib
 import json
+from collections import Counter
 from pathlib import Path
 
 from common import video_dir, edit_dir, load_transcript, words_only, write_json, norm
@@ -100,7 +101,7 @@ def build_candidates(folder: Path) -> list[dict]:
         follow_norm = [norm(w["text"]) for w in follow]
         sim = difflib.SequenceMatcher(None, seg_norm, follow_norm, autojunk=False).ratio() if follow_norm else 0.0
 
-        speakers = {w["speaker_id"] for w in seg}
+        speakers = Counter(w["speaker_id"] for w in seg)
         results.append({
             "raw_word_index_start": i1, "raw_word_index_end": i2,
             "follow_word_index_start": i2, "follow_word_index_end": i2 + len(follow),
@@ -109,7 +110,7 @@ def build_candidates(folder: Path) -> list[dict]:
             "n_words": len(seg), "deleted_text": text,
             "following_text_in_raw": follow_text, "similarity_to_following": round(sim, 3),
             "prefix_similarity": None,
-            "dominant_speaker": next(iter(speakers)), "n_speakers_in_run": len(speakers),
+            "dominant_speaker": speakers.most_common(1)[0][0], "n_speakers_in_run": len(speakers),
             "has_word_fragment": any(w["text"].strip().endswith("--") for w in seg),
             "has_internal_repetition": False,
             "label": "LOW_CONFIDENCE_CANDIDATE",

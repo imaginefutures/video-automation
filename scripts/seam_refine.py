@@ -200,10 +200,16 @@ def judge_batch(model: str, items: list[dict], folder: Path) -> dict[tuple[int, 
 
 
 JUDGE_FOR = {claude_cli.SONNET: claude_cli.OPUS, claude_cli.OPUS: claude_cli.SONNET}
+# 여러 출처가 합쳐진 컷(made_by="mixed")은 만든 모델 어느 것과도 다른 모델이 판정한다 - 전에는 무조건 Sonnet이라
+# Sonnet이 만든 출처가 섞인 컷을 Sonnet이 판정했다(판정≠생성 원칙 위반). Opus·Sonnet이 함께 만들었으면 Fable
+JUDGE_ORDER = [claude_cli.SONNET, claude_cli.OPUS, claude_cli.FABLE]
+JUDGE_FALLBACK = claude_cli.SONNET
 
 
-def judge_model_for(made_by: str) -> str:
-    return JUDGE_FOR.get(made_by, claude_cli.SONNET)
+def judge_model_for(made_by: str, makers: set[str] | None = None) -> str:
+    if made_by != "mixed" or not makers:
+        return JUDGE_FOR.get(made_by, claude_cli.SONNET)
+    return next((m for m in JUDGE_ORDER if m not in makers), JUDGE_FALLBACK)
 
 
 # --------------------------------------------------------------------------------- G2 재전사
@@ -409,6 +415,7 @@ def refine(folder: Path, max_rounds: int = 3) -> Path:
     # 지금까지 거쳐온 (wi_start, wi_end) 조합을 전부 기록해, 전에 봤던 조합으로 되돌아오면(A->B->A)
     # 진동으로 보고 점수 높은 쪽에 고정한다.
     state = {c["id"]: {"wi_start": c["wi_start"], "wi_end": c["wi_end"], "made_by": c["made_by"],
+                       "makers": {src.get("made_by") for src in c.get("sources") or []},
                        "flag": c.get("flag"), "flag_reason": c.get("flag_reason"),
                        "chosen_alt": "original", "boundary": None,
                        "seen": {(c["wi_start"], c["wi_end"])}}
@@ -436,11 +443,17 @@ def refine(folder: Path, max_rounds: int = 3) -> Path:
 
         groups: dict[str, list[dict]] = {}
         for it in judge_items:
-            groups.setdefault(judge_model_for(it["made_by"]), []).append(it)
+            groups.setdefault(judge_model_for(it["made_by"], state[it["cut_id"]]["makers"]), []).append(it)
         judgments: dict[tuple[int, str], AltJudgment] = {}
         for model, items in groups.items():
             print(f"  judging {len(items)} (cut,alt) pair(s) with {model}...")
-            judgments.update(judge_batch(model, items, folder))
+            try:
+                judgments.update(judge_batch(model, items, folder))
+            except Exception as e:  # noqa: BLE001 - Fable을 못 쓰면(계정·사용량) 예전처럼 Sonnet으로
+                if model == JUDGE_FALLBACK or model in JUDGE_FOR:
+                    raise
+                print(f"  {model} 판정 실패({e}) - {JUDGE_FALLBACK}로 대체")
+                judgments.update(judge_batch(JUDGE_FALLBACK, items, folder))
 
         changed = set()
         for cid in to_process:

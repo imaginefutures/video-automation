@@ -90,11 +90,11 @@ def build_markers_xml(edl: dict, clock: RationalClock, kept_segments: list[dict]
     """
     by_segment: dict[int, list[str]] = {i: [] for i in range(len(kept_segments))}
 
-    cut_spans = edl["cut_spans"]
-    # kept_segments[i] (i >= 1) directly follows cut_spans[i-1] in this EDL's construction
-    for i, span in enumerate(cut_spans):
-        seg_idx = i + 1
-        if seg_idx >= len(kept_segments):
+    # 컷 바로 뒤의 유지 구간을 시각으로 찾는다 - "kept_segments[i+1]이 cut_spans[i] 뒤"라는 가정은 컷이 0초에서
+    # 시작하거나 구간이 빠지면(compute_kept_segments·프레임 없는 조각 제거) 하나씩 밀려 엉뚱한 클립에 붙었다
+    for span in edl["cut_spans"]:
+        seg_idx = next((k for k, sg in enumerate(kept_segments) if sg["source_start"] >= span["end"] - 0.001), None)
+        if seg_idx is None:
             continue
         seg = kept_segments[seg_idx]
         start_frames = clock.frames(seg["source_start"])
@@ -329,9 +329,10 @@ def main() -> None:
 
     out_path.write_text(fcpxml)
 
-    n_review = sum(len(v) for k, v in markers_by_segment.items()) - len(edl["cut_spans"])
+    all_markers = [x for v in markers_by_segment.values() for x in v]
+    n_review = sum('completed="0"' in x for x in all_markers)
     print(f"kept segments: {len(kept_segments)}, timeline duration: {total_timeline_frames / clock.fps:.1f}s")
-    print(f"cut markers: {len(edl['cut_spans'])}, review (to-do) markers: {n_review}, transitions: {n_transitions}")
+    print(f"cut markers: {len(all_markers) - n_review}, review (to-do) markers: {n_review}, transitions: {n_transitions}")
     print(f"wrote {out_path}")
 
 

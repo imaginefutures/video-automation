@@ -850,7 +850,9 @@ Suggested kind: {dec.get('image_kind')}  (photo = realistic everyday scene, illu
                 for part in cand.get("content", {}).get("parts", []):
                     d = part.get("inlineData") or part.get("inline_data")
                     if d:
-                        name = f"{it['id']}_img{k}_{int(time.time())}.jpg"
+                        mime = d.get("mimeType") or d.get("mime_type") or "image/png"  # 확장자를 실제 형식에 맞춘다 (FCP·화면이 이름으로 형식을 정함)
+                        ext = "jpg" if mime in ("image/jpeg", "image/jpg") else "png"
+                        name = f"{it['id']}_img{k}_{int(time.time())}.{ext}"
                         (self.dir / name).write_bytes(base64.b64decode(d["data"]))
                         return name
             raise RuntimeError("이미지가 응답에 없습니다 (안전 필터에 걸렸을 수 있습니다)")
@@ -1197,6 +1199,10 @@ Duration D = {dur:.2f} seconds.
         import sys
         proc = subprocess.Popen([sys.executable, str(Path(__file__)), "--render-motion", str(html_path), str(out), f"{dur}", f"{fn}/{fd}"],
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        # stderr는 따로 비운다 - 끝날 때까지 안 읽으면 파이프(64KB)가 차는 순간 렌더 프로세스가 멈추고 stdout도 끊긴다
+        err: list[str] = []
+        reader = threading.Thread(target=lambda: err.append(proc.stderr.read()), daemon=True)
+        reader.start()
         try:
             for line in proc.stdout:
                 if line.startswith("frame "):
@@ -1210,8 +1216,9 @@ Duration D = {dur:.2f} seconds.
         finally:
             if proc.poll() is None:
                 proc.kill()
+        reader.join(5)
         if proc.returncode != 0 or not out.exists():
-            raise RuntimeError(f"영상 인코딩 실패: {proc.stderr.read()[-300:]}")
+            raise RuntimeError(f"영상 인코딩 실패: {''.join(err)[-300:]}")
 
     def _generate_motion(self, it: dict) -> None:
         self._stage(it, "renderer", "렌더러 확인 중…")
