@@ -9,3 +9,13 @@
   --mono: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, monospace;
   --r-sm: 6px; --r-md: 8px; --r-lg: 12px; --r-full: 9999px;
 }
+
+/* askConfirm() (shared.js) - 화면의 모달 위에 따로 뜨는 예/아니오 창. 값은 검토 화면 #modal과 같게 */
+.ask-overlay { position: fixed; inset: 0; z-index: 100; background: rgba(0,0,0,0.4); display: flex; align-items: center; justify-content: center; }
+.ask-box { background: var(--bg); border: 1px solid var(--line); padding: 22px 26px; border-radius: 14px; width: min(420px, calc(100vw - 48px));
+  line-height: 1.6; font-size: 14px; color: var(--ink); box-shadow: 0 24px 60px -14px rgba(0,0,0,0.25); }
+.ask-box p { margin: 0 0 16px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.ask-actions { display: flex; justify-content: flex-end; gap: 8px; }
+.ask-actions button { font: inherit; font-size: 13px; cursor: pointer; padding: 7px 14px; border-radius: var(--r-md); border: 1px solid var(--line); background: var(--panel); color: var(--ink); }
+.ask-actions .ask-yes { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-weight: 600; }
+.ask-actions button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }

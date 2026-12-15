@@ -2378,49 +2378,55 @@ $('#btnConfirm').addEventListener('click', async () => {
   showModal('<p>편집본을 만들고 컷 경계를 스스로 검토하는 중… (경계마다 재전사로 확인 - 영상 길이에 따라 1분 내외)</p>');
   const r = await (await fetch('/api/confirm', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })).json();
   if (!r.ok) { showModal(`<p>실패: ${esc(r.error)}</p><button onclick="hideModal()">닫기</button>`); return; }
+  const warnings = r.boundary_warnings || [];
+  // 컷편집이 확정 직전 스스로 검토한 결과: 각 컷 경계의 실제 이어붙인 오디오를 다시 전사해서
+  // 기대 단어 수와 비교한 것(G2) - 예상보다 많이 들리면 잔여음, 적게 들리면 절단 의심. 확정은
+  // 막지 않되(정상 발화 절대 보호 - 더 깎는 게 항상 안전한 건 아님) 정확한 위치를 짚어서 직접
+  // 들어보게 한다 (2026-09-29).
+  const warnBlock = warnings.length ? `
+    <p style="color:var(--danger)"><strong>⚠ 자체 검토에서 ${warnings.length}곳이 의심됩니다. 들어보세요:</strong></p>
+    <ul style="margin:4px 0 10px 18px">
+      ${warnings.map((w) => `<li><a href="#" onclick="hideModal();video.currentTime=Math.max(0,${w.start}-1);video.play();return false">${fmtDur(w.start)} ~ ${fmtDur(w.end)}</a> <span style="color:var(--muted);font-size:12px">${esc(w.note || '')}</span></li>`).join('')}
+    </ul>` : '';
+  // 백로그/R1-결과-영수증.md 영수증 - server.py의 Session.receipt()가 이번 확정과
+  // history.jsonl의 직전 확정(r.previous, 이 영상 자신은 제외) 양쪽을 계산해 함께 돌려준다.
+  const rc = r.receipt, prev = r.previous;
+  let receiptBlock = '';
+  if (rc) {
+    const totalCuts = rc.cuts_ng + rc.cuts_pause + rc.cuts_block + rc.cuts_manual;
+    const reviewLine = rc.review_sec == null ? '정답지 대조로 확정 (실시간 검토 없음)'
+      : prev && prev.review_sec != null && prev.review_sec > 0
+        ? `${fmtDur(rc.review_sec)} (지난 영상 ${fmtDur(prev.review_sec)} ${rc.review_sec <= prev.review_sec ? '▼' : '▲'}${Math.abs(Math.round((1 - rc.review_sec / prev.review_sec) * 100))}%)`
+        : fmtDur(rc.review_sec);
+    receiptBlock = `
+      <div style="margin:10px 0;padding:10px 12px;background:var(--panel);border:1px solid var(--line);border-radius:var(--r-md);font-size:13px;line-height:1.75">
+        <div>이번 영상 &nbsp;${fmtDur(rc.raw_sec)} → ${fmtDur(rc.result_sec)} (잘라낸 ${fmtDur(rc.raw_sec - rc.result_sec)})</div>
+        <div>자동 처리 &nbsp;컷 ${totalCuts}건 (NG ${rc.cuts_ng} · 쉼 ${rc.cuts_pause} · 대화블록 ${rc.cuts_block} · 수동 ${rc.cuts_manual})</div>
+        <div>내 결정 &nbsp;복원 ${rc.judge_restored ?? rc.restored} / 판단 필요 ${rc.judge_flagged ?? rc.flagged}건${rc.quick_total ? ` · 빠른 확인 ${rc.quick_total}건 통과` : ''}</div>
+        <div>검토 시간 &nbsp;${reviewLine}</div>
+        ${rc.cost_est_usd != null ? `<div>처리 비용 추정 &nbsp;$${rc.cost_est_usd.toFixed(2)}</div>` : ''}
+      </div>`;
+  }
+  const renderLine = (st) => st.state === 'rendering' ? `미리보기 렌더링 중… (${Math.round((Date.now() / 1000) - st.started)}s)`
+    : st.state === 'done' ? `미리보기 완료 (${st.seconds}s): <code>${esc(st.path)}</code>`
+    : st.state === 'error' ? `미리보기 실패: <code>${esc(st.detail)}</code>` : '';
+  showModal(`<h2>확정 완료</h2>
+    <p>편집 파일: <code>${esc(r.fcpxml)}</code></p>
+    <p>클립 ${r.kept_segments}개 · 제거 ${fmtDur(r.removed_sec)} · 결과 ${fmtDur(r.result_sec)}</p>
+    <p id="renderLine"></p>
+    ${receiptBlock}
+    ${warnBlock}
+    <p style="color:var(--muted);font-size:13px">Final Cut Pro에서: 라이브러리 열기 → 이 파일을 브라우저 패널로 드래그. 폴더 구조(edit/clean.mp4)를 유지하세요.</p>
+    <p style="font-size:13px">다음 단계: 완성 대본에 텍스트·이미지 인서트를 넣어 같은 파일로 다시 내보낼 수 있어요.</p>
+    <div style="display:flex;gap:8px;justify-content:flex-end"><button onclick="hideModal()">닫기</button><a href="/insert" style="text-decoration:none;padding:6px 14px;border-radius:var(--r-md);background:var(--accent);color:var(--accent-ink);font-weight:600">인서트 편집으로 →</a></div>`);
+  // 미리보기 렌더링 상태만 제자리에서 갱신한다 - 창을 다시 그리면 닫기를 눌러도 3초 뒤 다시 뜨고,
+  // 그사이 연 다른 창(다시 분석 확인 등)을 덮어 그 창의 답을 영영 받지 못했다
   const poll = async () => {
-    const st = (await (await fetch('/api/status')).json()).render;
-    const line = st.state === 'rendering' ? `미리보기 렌더링 중… (${Math.round((Date.now() / 1000) - st.started)}s)`
-      : st.state === 'done' ? `미리보기 완료 (${st.seconds}s): <code>${esc(st.path)}</code>`
-      : st.state === 'error' ? `미리보기 실패: <code>${esc(st.detail)}</code>` : '';
-    const warnings = r.boundary_warnings || [];
-    // 컷편집이 확정 직전 스스로 검토한 결과: 각 컷 경계의 실제 이어붙인 오디오를 다시 전사해서
-    // 기대 단어 수와 비교한 것(G2) - 예상보다 많이 들리면 잔여음, 적게 들리면 절단 의심. 확정은
-    // 막지 않되(정상 발화 절대 보호 - 더 깎는 게 항상 안전한 건 아님) 정확한 위치를 짚어서 직접
-    // 들어보게 한다 (2026-09-29).
-    const warnBlock = warnings.length ? `
-      <p style="color:var(--danger)"><strong>⚠ 자체 검토에서 ${warnings.length}곳이 의심됩니다. 들어보세요:</strong></p>
-      <ul style="margin:4px 0 10px 18px">
-        ${warnings.map((w) => `<li><a href="#" onclick="hideModal();video.currentTime=Math.max(0,${w.start}-1);video.play();return false">${fmtDur(w.start)} ~ ${fmtDur(w.end)}</a> <span style="color:var(--muted);font-size:12px">${esc(w.note || '')}</span></li>`).join('')}
-      </ul>` : '';
-    // 백로그/R1-결과-영수증.md 영수증 - server.py의 Session.receipt()가 이번 확정과
-    // history.jsonl의 직전 확정(r.previous, 이 영상 자신은 제외) 양쪽을 계산해 함께 돌려준다.
-    const rc = r.receipt, prev = r.previous;
-    let receiptBlock = '';
-    if (rc) {
-      const totalCuts = rc.cuts_ng + rc.cuts_pause + rc.cuts_block + rc.cuts_manual;
-      const reviewLine = rc.review_sec == null ? '정답지 대조로 확정 (실시간 검토 없음)'
-        : prev && prev.review_sec != null && prev.review_sec > 0
-          ? `${fmtDur(rc.review_sec)} (지난 영상 ${fmtDur(prev.review_sec)} ${rc.review_sec <= prev.review_sec ? '▼' : '▲'}${Math.abs(Math.round((1 - rc.review_sec / prev.review_sec) * 100))}%)`
-          : fmtDur(rc.review_sec);
-      receiptBlock = `
-        <div style="margin:10px 0;padding:10px 12px;background:var(--panel);border:1px solid var(--line);border-radius:var(--r-md);font-size:13px;line-height:1.75">
-          <div>이번 영상 &nbsp;${fmtDur(rc.raw_sec)} → ${fmtDur(rc.result_sec)} (잘라낸 ${fmtDur(rc.raw_sec - rc.result_sec)})</div>
-          <div>자동 처리 &nbsp;컷 ${totalCuts}건 (NG ${rc.cuts_ng} · 쉼 ${rc.cuts_pause} · 대화블록 ${rc.cuts_block} · 수동 ${rc.cuts_manual})</div>
-          <div>내 결정 &nbsp;복원 ${rc.judge_restored ?? rc.restored} / 판단 필요 ${rc.judge_flagged ?? rc.flagged}건${rc.quick_total ? ` · 빠른 확인 ${rc.quick_total}건 통과` : ''}</div>
-          <div>검토 시간 &nbsp;${reviewLine}</div>
-          ${rc.cost_est_usd != null ? `<div>처리 비용 추정 &nbsp;$${rc.cost_est_usd.toFixed(2)}</div>` : ''}
-        </div>`;
-    }
-    showModal(`<h2>확정 완료</h2>
-      <p>편집 파일: <code>${esc(r.fcpxml)}</code></p>
-      <p>클립 ${r.kept_segments}개 · 제거 ${fmtDur(r.removed_sec)} · 결과 ${fmtDur(r.result_sec)}</p>
-      <p>${line}</p>
-      ${receiptBlock}
-      ${warnBlock}
-      <p style="color:var(--muted);font-size:13px">Final Cut Pro에서: 라이브러리 열기 → 이 파일을 브라우저 패널로 드래그. 폴더 구조(edit/clean.mp4)를 유지하세요.</p>
-      <p style="font-size:13px">다음 단계: 완성 대본에 텍스트·이미지 인서트를 넣어 같은 파일로 다시 내보낼 수 있어요.</p>
-      <div style="display:flex;gap:8px;justify-content:flex-end"><button onclick="hideModal()">닫기</button><a href="/insert" style="text-decoration:none;padding:6px 14px;border-radius:var(--r-md);background:var(--accent);color:var(--accent-ink);font-weight:600">인서트 편집으로 →</a></div>`);
+    const el = $('#renderLine');
+    if (!el || $('#modal').style.display !== 'flex') return;  // 닫았거나 다른 창으로 바뀜 - 그만 본다
+    let st;
+    try { st = (await (await fetch('/api/status')).json()).render; } catch (e) { setTimeout(poll, 3000); return; }
+    el.innerHTML = renderLine(st);
     if (st.state === 'rendering') setTimeout(poll, 3000);
   };
   poll();

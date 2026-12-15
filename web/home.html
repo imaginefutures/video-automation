@@ -282,7 +282,8 @@ function fmtDate(iso) {
 }
 function fmtDuration(sec) {
   if (sec == null) return null;
-  const m = Math.floor(sec / 60), s = Math.round(sec % 60);
+  sec = Math.round(sec);  // 초를 먼저 반올림 - 119.6초가 "1분 60초"로 보이지 않게
+  const m = Math.floor(sec / 60), s = sec % 60;
   return m > 0 ? `${m}분 ${s}초` : `${s}초`;
 }
 
@@ -573,8 +574,8 @@ function wireAssetSec(k) {
   sec.addEventListener('dragleave', () => sec.classList.remove('drop'));
   sec.addEventListener('drop', (e) => { e.preventDefault(); sec.classList.remove('drop'); uploadAssets(k.kind, files(e.dataTransfer.files), addBtn); });
   if (k.mode === 'single') {
-    sec.querySelector('.asset-head [data-del]')?.addEventListener('click', () => {
-      if (confirm(`${k.label}를 지울까요?`)) assetPost('/api/assets/delete', { kind: k.kind });
+    sec.querySelector('.asset-head [data-del]')?.addEventListener('click', async () => {
+      if (await askConfirm(`${k.label}를 지울까요?`, '지우기')) assetPost('/api/assets/delete', { kind: k.kind });
     });
     return;
   }
@@ -589,17 +590,17 @@ function wireAssetSec(k) {
       const name = await promptModal('이름', x.name);
       if (name && name.trim() && name.trim() !== x.name) assetPost('/api/assets/rename', { kind: k.kind, id: x.id, name: name.trim() });
     });
-    r.querySelector('[data-del]').addEventListener('click', () => {
+    r.querySelector('[data-del]').addEventListener('click', async () => {
       const msg = k.kind === 'font'
         ? `"${x.name}"을 지울까요? ${x.used ? `영상 ${x.used}개의 글자 스타일이 기본 글꼴로 돌아갑니다 (이미 만든 인서트 이미지는 그대로).` : ''}`
         : `"${x.name}"을 지울까요? ${x.used ? `인서트 ${x.used}곳에서 빠지고, ` : ''}이미 내보낸 FCP 프로젝트에서도 파일을 찾을 수 없게 됩니다.`;
-      if (confirm(msg)) assetPost('/api/assets/delete', { kind: k.kind, id: x.id });
+      if (await askConfirm(msg, '지우기')) assetPost('/api/assets/delete', { kind: k.kind, id: x.id });
     });
   });
 }
 
 // --------------------------------------------------------------------------------- 주제별 분할 목록
-const fmtClock = (t) => `${Math.floor(t / 60)}:${String(Math.round(t % 60)).padStart(2, '0')}`;
+const fmtClock = (t) => { t = Math.round(t); return `${Math.floor(t / 60)}:${String(t % 60).padStart(2, '0')}`; };
 let splitPoll = null;
 async function loadSplits() {
   let data;
@@ -810,8 +811,8 @@ async function claudeAccountPost(path, account) {
 function isSetupComplete(data) { return data.claude_logged_in && data.keys.every((k) => k.set || k.optional) && data.ffmpeg && data.ffprobe; }
 function wireSetupButtons(data, onSave) {
   $$('[data-claude-login]').forEach((b) => b.addEventListener('click', () => openClaudeLogin(b.dataset.claudeLogin)));
-  $$('[data-claude-logout]').forEach((b) => b.addEventListener('click', () => {
-    if (confirm(`Claude 계정 ${b.dataset.claudeLogout}에서 로그아웃할까요?`)) claudeAccountPost('logout', b.dataset.claudeLogout);
+  $$('[data-claude-logout]').forEach((b) => b.addEventListener('click', async () => {
+    if (await askConfirm(`Claude 계정 ${b.dataset.claudeLogout}에서 로그아웃할까요?`, '로그아웃')) claudeAccountPost('logout', b.dataset.claudeLogout);
   }));
   $$('input[name="claudeActive"]').forEach((r) => r.addEventListener('change', () => claudeAccountPost('active', r.value)));
   if (!(data.ffmpeg && data.ffprobe) && data.brew) $('#btnInstallFfmpeg').addEventListener('click', startFfmpegInstall);

@@ -252,7 +252,7 @@ let selSent = null, focusB = null;   // 선택한 문장 번호, 선택한 경�
 let stopAt = null;
 
 const fmt = t => { t = Math.max(0, t); const m = Math.floor(t / 60), s = Math.floor(t % 60); return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`; };
-const fmtDur = t => `${Math.floor(t / 60)}:${String(Math.round(t % 60)).padStart(2, '0')}`;
+const fmtDur = t => { t = Math.round(t); return `${Math.floor(t / 60)}:${String(t % 60).padStart(2, '0')}`; };
 const clone = o => JSON.parse(JSON.stringify(o));
 function toast(msg) { const t = $('#toast'); t.textContent = msg; t.classList.add('show'); clearTimeout(toast.h); toast.h = setTimeout(() => t.classList.remove('show'), 2200); }
 const sentText = i => (dec.text_edits && dec.text_edits[i] != null) ? dec.text_edits[i] : S.sentences[i].text;
@@ -261,7 +261,7 @@ async function load() {
   S = await (await fetch('/api/state')).json();
   dec = S.decisions; segs = S.segments;
   dec.intros ||= []; dec.dismissed ||= [];
-  if (S.exporting) pollExport();
+  if (S.exporting) { showExportProgress(); pollExport(); }
   try { $('#keysBox').open = localStorage.getItem('split.keysOpen') === '1'; } catch (e) { /* 저장소 없음 - 접힌 채로 */ }
   $('#keysBox').addEventListener('toggle', () => { try { localStorage.setItem('split.keysOpen', $('#keysBox').open ? '1' : '0'); } catch (e) { /* 무시 */ } });
   $('#name').textContent = S.name; $('#name').title = S.name;
@@ -544,14 +544,15 @@ $('#main').addEventListener('scroll', () => requestAnimationFrame(markActive));
 document.addEventListener('keydown', e => {
   if (e.target.isContentEditable || $('#modal').classList.contains('show')) return;
   const mod = e.metaKey || e.ctrlKey;
-  if (mod && e.key.toLowerCase() === 'z') { e.preventDefault(); e.shiftKey ? redo() : undo(); return; }
+  // 글자 단축키는 e.code로 - 한글 입력 상태면 e.key가 ㅋ·ㅡ·ㄴ이 돼서 아무 일도 안 일어난다
+  if (mod && e.code === 'KeyZ') { e.preventDefault(); e.shiftKey ? redo() : undo(); return; }
   if (e.key === ' ') { e.preventDefault(); player.paused ? (stopAt = null, player.play()) : player.pause(); return; }
   if (focusB != null && document.activeElement?.classList.contains('boundary')) {
     if (e.key === 'ArrowUp') { e.preventDefault(); moveBoundary(focusB, dec.ends[focusB] - 1, 'key'); return; }
     if (e.key === 'ArrowDown') { e.preventDefault(); moveBoundary(focusB, dec.ends[focusB] + 1, 'key'); return; }
-    if (e.key.toLowerCase() === 'm') { e.preventDefault(); mergeAt(focusB); return; }
+    if (e.code === 'KeyM') { e.preventDefault(); mergeAt(focusB); return; }
   }
-  if (e.key.toLowerCase() === 's' && !mod && selSent != null) { e.preventDefault(); splitAt(selSent); return; }
+  if (e.code === 'KeyS' && !mod && selSent != null) { e.preventDefault(); splitAt(selSent); return; }
   if (e.key === 'Escape') { selSent = null; focusB = null; document.activeElement?.blur(); render(); }
 });
 
@@ -745,32 +746,38 @@ function wireResults() {
   $('#mClose').onclick = hideModal;
 }
 
-let exportDismissed = false, exportTimer = null;  // 진행 중 닫기 - 폴링이 0.8초마다 모달을 다시 열지 않게
+let exportTimer = null;
+// 진행 창이 지금 떠 있는지 - 닫았거나(닫기·Esc·바깥 클릭) 다른 창을 보는 중이면 폴링이 창을 덮지 않고, 끝나면 토스트로만 알린다
+const exportWatched = () => $('#modal').classList.contains('show') && !!$('#exportProgress');
+function showExportProgress() {
+  showModal(`<h2>내보내는 중<span class="info" tabindex="0" title="편마다 영상을 프레임 단위로 잘라 다시 인코딩합니다. 창을 닫아도 계속 진행됩니다.">i</span></h2>
+    <div id="exportProgress"><div class="progress-track"><div class="progress-fill" id="exportFill" style="width:0%"></div></div>
+    <div id="exportLabel" style="font-size:13px"></div></div>
+    <div class="modal-actions"><button class="btn-secondary" id="mCancel">중단</button><button class="btn-secondary" id="mClose" style="margin-left:auto">닫기</button></div>`);
+  $('#mCancel').onclick = async () => { $('#mCancel').disabled = true; $('#mCancel').textContent = '중단하는 중…'; await fetch('/api/export/cancel', { method: 'POST' }); };
+  $('#mClose').onclick = hideModal;
+}
 async function startExport() {
-  exportDismissed = false;
   const r = await fetch('/api/export', { method: 'POST' });
   const data = await r.json();
   if (!r.ok && !String(data.error || '').includes('이미')) { toast(data.error || '내보내기를 시작하지 못했습니다'); return; }
-  S.exporting = true; renderExportNote(); pollExport();
+  S.exporting = true; renderExportNote(); showExportProgress(); pollExport();
 }
 async function pollExport() {
   clearTimeout(exportTimer);
   let st;
   try { st = await (await fetch('/api/export/status')).json(); } catch (e) { exportTimer = setTimeout(pollExport, 1500); return; }
   if (st.running) {
-    if (exportDismissed) { exportTimer = setTimeout(pollExport, 800); return; }
-    const pct = st.n ? Math.round((st.k / st.n) * 100) : 0;
-    showModal(`<h2>내보내는 중<span class="info" tabindex="0" title="편마다 영상을 프레임 단위로 잘라 다시 인코딩합니다. 창을 닫아도 계속 진행됩니다.">i</span></h2>
-      <div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>
-      <div style="font-size:13px"><span class="mono">${Math.min(st.k + 1, st.n)}/${st.n}</span> ${esc(st.title)}</div>
-      <div class="modal-actions"><button class="btn-secondary" id="mCancel">중단</button><button class="btn-secondary" id="mClose" style="margin-left:auto">닫기</button></div>`);
-    $('#mCancel').onclick = async () => { $('#mCancel').disabled = true; $('#mCancel').textContent = '중단하는 중…'; await fetch('/api/export/cancel', { method: 'POST' }); };
-    $('#mClose').onclick = () => { exportDismissed = true; hideModal(); };
+    if (exportWatched()) {  // 창을 새로 그리지 않고 제자리에서 - "중단하는 중…" 상태가 풀리지 않게
+      $('#exportFill').style.width = `${st.n ? Math.round((st.k / st.n) * 100) : 0}%`;
+      $('#exportLabel').innerHTML = `<span class="mono">${Math.min(st.k + 1, st.n)}/${st.n}</span> ${esc(st.title)}`;
+    }
     exportTimer = setTimeout(pollExport, 800); return;
   }
+  const watched = exportWatched();
   S.exporting = false; S.export = st.export; renderExportNote();
-  if (st.cancelled) { exportDismissed = false; hideModal(); toast('내보내기를 중단했습니다'); return; }
-  if (exportDismissed) { exportDismissed = false; toast(st.error ? '내보내지 못했습니다' : '내보내기를 마쳤습니다'); return; }
+  if (st.cancelled) { if (watched) hideModal(); toast('내보내기를 중단했습니다'); return; }
+  if (!watched) { toast(st.error ? '내보내지 못했습니다' : '내보내기를 마쳤습니다'); return; }
   if (st.error) {
     showModal(`<h2>내보내지 못했습니다</h2><div class="err-box">${esc(st.error)}</div>
       <div class="modal-actions"><button class="btn-secondary" id="mAgain">다시 시도</button><button class="btn-secondary" id="mClose" style="margin-left:auto">닫기</button></div>`);
@@ -779,7 +786,7 @@ async function pollExport() {
   if (st.export) { showModal(resultsHtml(st.export)); wireResults(); }
 }
 $('#btnExport').onclick = () => {
-  if (S.exporting) { exportDismissed = false; return pollExport(); }
+  if (S.exporting) { showExportProgress(); return pollExport(); }
   if (S.export && !S.export.stale) { showModal(resultsHtml(S.export)); wireResults(); return; }
   const missing = segs.map((g, k) => k + 1).filter(k => !dec.intros[k - 1]);
   if (missing.length) { showModal(`<h2>인트로 이미지가 없습니다</h2><p class="note">${missing.join(', ')}편에 인트로를 먼저 만들어주세요. 없으면 내보낼 수 없습니다.</p>

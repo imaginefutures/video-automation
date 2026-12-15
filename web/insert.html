@@ -403,7 +403,7 @@ function renderSugBar() {
     try { await api('/api/insert/suggest/cancel'); S.suggest = { ...S.suggest, cancel: true }; renderSugBar(); toast('중단하는 중'); } catch (e) { toast(e.message); }
   });
   $('#sugAgain')?.addEventListener('click', async () => {
-    if (hasAny && !confirm('지금 있는 인서트는 그대로 두고, 대본 전체를 다시 읽어 빈 구간 중 넣을 만한 곳만 더 제안할까요? (영상당 약 $0.3)')) return;
+    if (hasAny && !(await askConfirm('지금 있는 인서트는 그대로 두고, 대본 전체를 다시 읽어 빈 구간 중 넣을 만한 곳만 더 제안할까요? (영상당 약 $0.3)', '더 제안'))) return;
     try { await api('/api/insert/suggest'); S.suggest = { state: 'running' }; renderSugBar(); schedulePoll(); } catch (e) { toast(e.message); }
   });
 }
@@ -424,7 +424,17 @@ function renderFontWarn() {
 async function refresh() {
   const prevSel = selId;
   const prevStatus = S.items.find((i) => i.id === prevSel)?.status;
-  const st = await (await fetch('/api/insert/state')).json();
+  let st;
+  try {
+    const r = await fetch('/api/insert/state');
+    if (!r.ok) throw new Error(`상태를 불러오지 못했어요 (${r.status})`);
+    st = await r.json();
+  } catch (e) {
+    // 서버 재시작·노트북 잠자기 등 - 폴링을 끊지 않고 잠시 뒤 다시 본다(예전엔 한 번 실패하면 "만드는 중"에 멈춰 있었다)
+    clearTimeout(pollTimer);
+    pollTimer = setTimeout(pollRefresh, 3000);
+    throw e;
+  }
   const cutsChanged = JSON.stringify(st.cut_spans) !== JSON.stringify(S.cut_spans);
   S = st;
   if (cutsChanged) { buildKept(); renderDoc(); }
@@ -436,9 +446,10 @@ async function refresh() {
   } else renderAll();
   schedulePoll();
 }
+const pollRefresh = () => refresh().catch(() => {});  // 폴링에서의 실패는 위에서 다시 잡는다 - 직접 부른 곳만 오류를 받는다
 function schedulePoll() {
   clearTimeout(pollTimer);
-  if (S.items.some((i) => BUSY.has(i.status)) || S.suggest?.state === 'running' || S.sfx_mix?.measuring) pollTimer = setTimeout(refresh, 1500);
+  if (S.items.some((i) => BUSY.has(i.status)) || S.suggest?.state === 'running' || S.sfx_mix?.measuring) pollTimer = setTimeout(pollRefresh, 1500);
 }
 
 // ---------------------------------------------------------------- 대본 (잘린 말은 안 보임)
@@ -916,9 +927,9 @@ function renderDecisionBar() {
     bar.innerHTML = `<div class="db-top">${formChip(it)}${statusChip(it)}<span class="db-time mono">${fmt(it.t_start)} · ${dur}초</span>
         <span class="db-nav"><button id="dbPrev" title="이전 (↑)" ${k <= 0 ? 'disabled' : ''}>▲</button><button id="dbNext" title="다음 (↓)" ${k >= list.length - 1 ? 'disabled' : ''}>▼</button></span></div>
       <div class="db-act">${actions}</div>${strip}`;
-    bar.querySelectorAll('[data-act]').forEach((b) => b.addEventListener('click', () => {
-      if (b.dataset.act === 'delete' && it.status !== 'draft' && !confirm('이 인서트를 목록에서 지울까요?')) return;
-      if (b.dataset.act === 'retry' && ['image', 'video'].includes(it.form) && !confirm(`다시 시도할까요? (${COST[it.form]})`)) return;
+    bar.querySelectorAll('[data-act]').forEach((b) => b.addEventListener('click', async () => {
+      if (b.dataset.act === 'delete' && it.status !== 'draft' && !(await askConfirm('이 인서트를 목록에서 지울까요?', '지우기'))) return;
+      if (b.dataset.act === 'retry' && ['image', 'video'].includes(it.form) && !(await askConfirm(`다시 시도할까요? (${COST[it.form]})`, '다시 시도'))) return;
       act(it, b.dataset.act);
     }));
   }
@@ -1082,15 +1093,15 @@ function renderDetail() {
   box.querySelector('#mYellow')?.addEventListener('input', (e) => { u[u.tab].lines = e.target.value; });
   const splitLines = (t) => t.split('\n').map((x) => x.trim()).filter(Boolean);
   const lines = () => splitLines(u.text.lines);
-  const build = (auto) => {
+  const build = async (auto) => {
     // 지금 돈 들인 결과(이미지·영상)를 덮어쓰는 생성은 한 번 더 확인 - 실패하면 이전 결과로 돌아가지만 성공하면 사라진다
-    if (has && ['image', 'video'].includes(it.form) && ['image', 'video'].includes(u.tab) && !confirm(`${FORM_KO[u.tab]} 생성 - 지금 결과가 새 결과로 바뀌어요. 계속할까요? (${COST[u.tab]})`)) return;
+    if (has && ['image', 'video'].includes(it.form) && ['image', 'video'].includes(u.tab) && !(await askConfirm(`${FORM_KO[u.tab]} 생성 - 지금 결과가 새 결과로 바뀌어요. 계속할까요? (${COST[u.tab]})`, '새로 만들기'))) return;
     act(it, 'build', u.tab === 'text'
       ? { form: 'text', auto, layout: u.text.layout, lines: lines(), source: u.text.source }
       : { form: u.tab, prompt: u[u.tab].prompt, lines: splitLines(u[u.tab].lines), ...(u.tab === 'image' && u.image.kind !== 'auto' ? { kind: u.image.kind } : {}) });
   };
-  box.querySelector('#mAuto')?.addEventListener('click', () => {
-    if (has && it.form === 'text' && !confirm('지금 글자를 AI가 새로 쓴 것으로 바꿔요. 계속할까요?')) return;
+  box.querySelector('#mAuto')?.addEventListener('click', async () => {
+    if (has && it.form === 'text' && !(await askConfirm('지금 글자를 AI가 새로 쓴 것으로 바꿔요. 계속할까요?', '바꾸기'))) return;
     build(true);
   });
   box.querySelector('#mGo')?.addEventListener('click', () => {
@@ -1099,8 +1110,8 @@ function renderDetail() {
     } else build(false);
   });
   box.querySelectorAll('.cands button').forEach((b) => b.addEventListener('click', () => act(it, 'choose', { index: +b.dataset.k })));
-  box.querySelectorAll('[data-act]').forEach((b) => b.addEventListener('click', () => {
-    if (b.dataset.act === 'delete' && !confirm('이 인서트를 목록에서 지울까요?')) return;
+  box.querySelectorAll('[data-act]').forEach((b) => b.addEventListener('click', async () => {
+    if (b.dataset.act === 'delete' && !(await askConfirm('이 인서트를 목록에서 지울까요?', '지우기'))) return;
     act(it, b.dataset.act);
   }));
   box.querySelector('#dSfx')?.addEventListener('change', async (e) => {
@@ -1136,7 +1147,7 @@ async function act(it, action, extra = {}) {
     lastOv = '';
     if (['approve', 'reject', 'reopen'].includes(action)) toast({ approve: '승인했어요', reject: '취소했어요 - 내보내기에서 빠져요', reopen: '확인 전으로 되돌렸어요' }[action]);
     if (action === 'build') toast('만드는 중…');
-    if (['retry', 'build'].includes(action)) setTimeout(refresh, 700);  // 서버 작업이 막 시작돼 아직 '만드는 중'이 안 보여도 폴링이 이어지게
+    if (['retry', 'build'].includes(action)) setTimeout(pollRefresh, 700);  // 서버 작업이 막 시작돼 아직 '만드는 중'이 안 보여도 폴링이 이어지게
     if (action === 'retry') toast('다시 시도하는 중…');
     if (action === 'cancel') toast('중단하는 중 - 지금 단계가 끝나면 멈춰요');
   } catch (e) { toast(e.message); }
@@ -1145,7 +1156,7 @@ async function act(it, action, extra = {}) {
 // ---------------------------------------------------------------- 내보내기
 $('#btnExport').addEventListener('click', async () => {
   const pending = S.items.filter((i) => i.status === 'ready').length;
-  if (pending && !confirm(`확인 전 인서트 ${pending}개는 빠지고, 승인한 것만 들어갑니다. 내보낼까요?`)) return;
+  if (pending && !(await askConfirm(`확인 전 인서트 ${pending}개는 빠지고, 승인한 것만 들어갑니다. 내보낼까요?`, '내보내기'))) return;
   try {
     const res = await fetch('/api/insert/export', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
     const r = await res.json();
@@ -1165,14 +1176,15 @@ $('#btnExport').addEventListener('click', async () => {
 
 document.addEventListener('keydown', (e) => {
   if (e.target.matches('textarea, input, select')) return;
-  if (e.key === ' ') { e.preventDefault(); video.paused ? video.play() : video.pause(); }
   if (e.key === 'Escape') { hideModal(); $('#mkBtn').style.display = 'none'; }
-  if (modalOpen()) return;  // 팝업이 떠 있는 동안 ↑↓·A·X가 뒤의 인서트를 바꾸지 않게
+  if (modalOpen()) return;  // 팝업이 떠 있는 동안 스페이스·↑↓·A·X가 뒤의 영상·인서트를 바꾸지 않게
+  if (e.key === ' ') { e.preventDefault(); video.paused ? video.play() : video.pause(); }
   const cur = S?.items.find((i) => i.id === selId);
   if (e.key === 'ArrowDown') { e.preventDefault(); step(1); }
   if (e.key === 'ArrowUp') { e.preventDefault(); step(-1); }
-  if (cur && (e.key === 'a' || e.key === 'A') && cur.status === 'ready') act(cur, 'approve');   // 승인하고 다음 확인 전으로
-  if (cur && (e.key === 'x' || e.key === 'X') && ['ready', 'approved', 'suggested'].includes(cur.status)) act(cur, 'reject');
+  // 글자 단축키는 e.code로 - 한글 입력 상태면 e.key가 ㅁ·ㅌ이 돼서 아무 일도 안 일어난다(검토 화면 10-02와 같은 수정)
+  if (cur && e.code === 'KeyA' && cur.status === 'ready') act(cur, 'approve');   // 승인하고 다음 확인 전으로
+  if (cur && e.code === 'KeyX' && ['ready', 'approved', 'suggested'].includes(cur.status)) act(cur, 'reject');
 });
 
 load();
