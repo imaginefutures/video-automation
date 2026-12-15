@@ -5,15 +5,10 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>주제별 분할</title>
 <link rel="icon" href="data:,">
+<link rel="stylesheet" href="/static/shared.css">
 <style>
   :root {
-    /* "편집자의 교정지" 토큰 - web/index.html과 같은 값 (see DESIGN.md) */
-    --bg: #ffffff; --panel: #fafafa; --surface-2: #f5f5f5; --ink: #171717; --muted: #666666; --line: #ebebeb; --line-strong: #a1a1a1;
-    --proposal-bg: #ffefcf; --proposal-line: #ab570a;
-    --accent: #0070f3; --accent-soft: #d3e5ff; --accent-ink: #ffffff; --accent-strong: #0058c0;
-    --chip: rgba(0,0,0,0.045); --chip-hover: rgba(0,0,0,0.08);
-    --mono: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, monospace;
-    --r-sm: 6px; --r-md: 8px; --r-lg: 12px; --r-full: 9999px;
+    /* 공통 토큰은 /static/shared.css (see DESIGN.md), 여기는 분할 화면에만 있는 것 */
     --sidebar-w: 248px; --video-w: clamp(200px, 24vw, 420px);
   }
   * { box-sizing: border-box; }
@@ -245,20 +240,7 @@
 <div id="toast" role="status" aria-live="polite"></div>
 <div id="modal"><div class="box" role="dialog" aria-modal="true" aria-label="내보내기" id="modalBox"></div></div>
 
-<script>
-// 화면 오류를 서버 로그에 남긴다 - 홈 화면 "로그 공유"로 받았을 때 화면 버그 원인을 찾을 수 있게.
-// 본 스크립트에 문법 오류가 있어도 잡히도록 따로 먼저 둔다.
-(() => {
-  let sent = 0;
-  const report = (kind, message, stack, src) => {
-    if (sent++ >= 20) return;  // 같은 오류가 반복돼도 로그를 덮지 않게
-    fetch('/api/client_error', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ kind, message: String(message), stack: String(stack || ''), src: src || '', page: location.pathname }) }).catch(() => {});
-  };
-  window.addEventListener('error', (e) => report('error', e.message, e.error && e.error.stack, e.filename ? `${e.filename}:${e.lineno}:${e.colno}` : ''));
-  window.addEventListener('unhandledrejection', (e) => { const r = e.reason; report('promise', (r && r.message) || r, r && r.stack); });
-})();
-</script>
+<script src="/static/shared.js"></script>
 <script>
 const $ = (s, el = document) => el.querySelector(s);
 const player = $('#player');
@@ -762,7 +744,6 @@ function wireResults() {
   $('#mAgain').onclick = startExport;
   $('#mClose').onclick = hideModal;
 }
-const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
 let exportDismissed = false, exportTimer = null;  // 진행 중 닫기 - 폴링이 0.8초마다 모달을 다시 열지 않게
 async function startExport() {

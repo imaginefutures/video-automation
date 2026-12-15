@@ -174,7 +174,7 @@ components:
 
 **The Ink Note Rule.** 실패는 색이 아니라 검은 잉크와 그린 경고 아이콘으로 쓴다. 교정자가 검은 펜으로 남긴 메모다. 연한 배지들 사이에서 가장 진한 Press Ink 배지가 되고, 오류 문구는 잉크 글자에 경고 아이콘을 붙인다(2026-10-06 결정).
 
-**The Token-Only Rule.** 새 컴포넌트는 `:root` 변수만 쓰고 hex를 직접 쓰지 않는다. 예외는 문서화된 것뿐이다: 토스트·툴팁·비디오 컨트롤 바의 Press Ink 고정 배경, CSS 변수를 못 읽는 파형 캔버스(파형 #4d4d4d, 재생헤드 Approval Blue, 잘림 회색 해치, 잔음 의심 Query 색 - 같은 값을 JS에 직접 두고, 바뀌면 양쪽 함께 갱신).
+**The Token-Only Rule.** 새 컴포넌트는 `:root` 변수만 쓰고 hex를 직접 쓰지 않는다. 네 화면 공통 토큰은 `web/shared.css`에, 한 화면에만 쓰는 토큰은 그 화면의 `:root`에 둔다. 예외는 문서화된 것뿐이다: 토스트·툴팁·비디오 컨트롤 바의 Press Ink 고정 배경, CSS 변수를 못 읽는 파형 캔버스(파형 #4d4d4d, 재생헤드 Approval Blue, 잘림 회색 해치, 잔음 의심 Query 색 - 같은 값을 JS에 직접 두고, 바뀌면 양쪽 함께 갱신).
 
 ## Typography
 

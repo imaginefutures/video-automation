@@ -4,18 +4,13 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>video-cut 프로젝트 홈</title>
+<link rel="stylesheet" href="/static/shared.css">
 <style>
   /* 색상 변수는 web/index.html의 것과 맞췄다(DESIGN.md 참고 - 같은
      Vercel풍 라이트 톤) - 검토 화면과 홈 화면이 다른 느낌으로 보이지 않게. */
   :root {
-    --bg: #ffffff; --panel: #fafafa; --surface-2: #f5f5f5; --ink: #171717; --muted: #666666; --line: #ebebeb; --line-strong: #a1a1a1;
-    --accent: #0070f3; --accent-soft: #d3e5ff; --accent-ink: #ffffff; --accent-strong: #0058c0;
-    /* 검토 대기(질의) 표시 - 검토 화면과 같은 이름. 빨강(--danger)은 삭제 동작 전용인데 홈 화면엔
+    /* 공통 토큰은 /static/shared.css. 빨강(--danger)은 삭제 동작 전용인데 홈 화면엔
        삭제 동작이 없어 선언하지 않는다(10-06 polish: 실패 표시가 빨강을 빌려 쓰던 걸 잉크로 바꿈) */
-    --proposal-line: #ab570a; --proposal-bg: #ffefcf;
-    --chip: rgba(0,0,0,0.045); --chip-hover: rgba(0,0,0,0.08);
-    --mono: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, monospace;
-    --r-sm: 6px; --r-md: 8px; --r-lg: 12px; --r-full: 9999px;
   }
   * { box-sizing: border-box; }
   html, body { margin: 0; min-height: 100%; background: var(--bg); color: var(--ink);
@@ -266,20 +261,7 @@
 
 <div id="toast"></div>
 
-<script>
-// 화면 오류를 서버 로그에 남긴다 - 홈 화면 "로그 공유"로 받았을 때 화면 버그 원인을 찾을 수 있게.
-// 본 스크립트에 문법 오류가 있어도 잡히도록 따로 먼저 둔다.
-(() => {
-  let sent = 0;
-  const report = (kind, message, stack, src) => {
-    if (sent++ >= 20) return;  // 같은 오류가 반복돼도 로그를 덮지 않게
-    fetch('/api/client_error', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ kind, message: String(message), stack: String(stack || ''), src: src || '', page: location.pathname }) }).catch(() => {});
-  };
-  window.addEventListener('error', (e) => report('error', e.message, e.error && e.error.stack, e.filename ? `${e.filename}:${e.lineno}:${e.colno}` : ''));
-  window.addEventListener('unhandledrejection', (e) => { const r = e.reason; report('promise', (r && r.message) || r, r && r.stack); });
-})();
-</script>
+<script src="/static/shared.js"></script>
 <script>
 const $ = (s, r = document) => r.querySelector(s);
 let toastTimer = null;
@@ -304,7 +286,6 @@ function fmtDuration(sec) {
   return m > 0 ? `${m}분 ${s}초` : `${s}초`;
 }
 
-function esc(s) { return String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
 
 // 실패 표시용 경고 아이콘 - 빨강 대신 잉크(DESIGN.md The Ink Note Rule)
 const WARN_ICON = (size, color) => `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="${color}" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.3 3.9 2.4 17.6A2 2 0 0 0 4.1 20.6h15.8a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><path d="M12 9v4.5"/><path d="M12 17h.01"/></svg>`;
@@ -408,22 +389,6 @@ async function showErrorDetail(p, card) {
 
 // 오류 로그 복사 - 사용자가 로그를 그대로 붙여 보내는 게 원인을 찾는 가장 빠른 길이라(10-06 실제로
 // 그렇게 원인을 찾음) 드래그 선택에 기대지 않고 버튼 하나로. clipboard API가 막힌 환경 대비 폴백 포함.
-async function copyText(text, btn) {
-  let ok = false;
-  try { await navigator.clipboard.writeText(text); ok = true; } catch (e) {
-    const ta = document.createElement('textarea');
-    ta.value = text; ta.style.cssText = 'position:fixed;top:-1000px;opacity:0';
-    document.body.appendChild(ta); ta.select();
-    try { ok = document.execCommand('copy'); } catch (e2) { ok = false; }
-    ta.remove();
-  }
-  if (btn) {
-    const label = btn.dataset.label || btn.textContent;
-    btn.dataset.label = label;
-    btn.textContent = ok ? '복사됨 ✓' : '복사 실패 - 직접 선택하세요';
-    setTimeout(() => { btn.textContent = label; }, 1800);
-  }
-}
 
 // 서버/처리 프로세스가 뜨자마자 죽으면 홈 서버가 그 실행의 출력(detail)을 같이 보낸다 - 토스트는
 // 금방 사라지고 경로만으로는 원인을 알 수 없어, 출력이 있으면 창으로 보여준다(10-06).

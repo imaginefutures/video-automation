@@ -13,9 +13,9 @@ import argparse
 import json
 import subprocess
 import tempfile
+from pathlib import Path
 
 from media import write_concat_list
-from pathlib import Path
 
 FADE = 0.03
 
