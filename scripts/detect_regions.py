@@ -182,6 +182,8 @@ def build_document_view(chunk_lines_: list[dict], covered: set[int], block_cover
             tag = " [화자 이탈 블록]"
         elif any(wi in covered for wi in rng):
             tag = " [이미 잡힘]"
+        # 줄 표시는 끝 단어 포함 그대로 둔다 - 여기 범위는 대략이면 되고 경계는 Stage 2가 정한다. 12-15 BS145에서
+        # 반열림(+1)으로 바꿔 보니 두 번 모두 같은 자리(1724-1743)를 새로 잘라 정밀도만 0.04 떨어졌다 (검증-결과-BS145.md)
         out.append(f"[{ln['wi_start']}-{ln['wi_end']}]{tag} {ln['text']}")
     return "\n".join(out)
 
@@ -189,6 +191,21 @@ def build_document_view(chunk_lines_: list[dict], covered: set[int], block_cover
 def llm_scan(doc_view: str, folder: Path) -> list[RegionFlag]:
     return claude_cli.ask(folder, "detect_regions", model=LLM_MODEL, max_tokens=8000, system=SYSTEM,
                           content=doc_view, schema=RegionScan, effort="high").regions
+
+
+def fit_flag(f: RegionFlag, n_words: int) -> bool:
+    """모델이 준 번호를 전사 범위 안으로. 시작이 범위 밖이거나 빈 구간이면 그 한 건만 버린다 - 전에는 범위 밖 번호 하나가
+    IndexError를 내 이 단계 전체가 LLM 없는 경로로 다시 돌았다(다른 청크가 찾은 것까지 모두 잃음)."""
+    f.wi_end = min(f.wi_end, n_words)
+    if not 0 <= f.wi_start < f.wi_end:
+        return False
+    if f.ref_wi_start is not None and f.ref_wi_end is not None:
+        f.ref_wi_end = min(f.ref_wi_end, n_words)
+        if not 0 <= f.ref_wi_start < f.ref_wi_end:
+            f.ref_wi_start = f.ref_wi_end = None
+    else:
+        f.ref_wi_start = f.ref_wi_end = None
+    return True
 
 
 # --------------------------------------------------------------------------------- main
@@ -222,6 +239,9 @@ def detect(folder: Path, use_llm: bool = True) -> Path:
             futures = [pool.submit(scan_chunk, c) for c in chunks]
             for fut in as_completed(futures):
                 for f in fut.result():
+                    if not fit_flag(f, len(words)):
+                        print(f"  [skip] 범위 밖 구간(wi {f.wi_start}-{f.wi_end}, 단어 {len(words)}개) - 버림")
+                        continue
                     key = (f.wi_start, f.wi_end, f.kind)
                     if key in seen:
                         continue

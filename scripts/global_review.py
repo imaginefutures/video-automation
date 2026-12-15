@@ -27,6 +27,7 @@ import argparse
 import json
 import subprocess
 import sys
+from itertools import groupby
 from pathlib import Path
 from typing import Literal, Optional
 
@@ -50,26 +51,21 @@ def build_pd_view(words: list[dict], final_cuts: list[dict]) -> str:
     없으면 모델이 추측한 값을 내놓고 대부분 틀린다). 잘린 부분도 그대로 보여준다(PD는 뭐가 왜
     잘렸는지 알아야 판단할 수 있음)."""
     from detect_speaker_blocks import split_lines
-    cuts_sorted = sorted(final_cuts, key=lambda c: c["wi_start"])
-    cut_at_start = {c["wi_start"]: c for c in cuts_sorted}
+    # 단어마다 덮는 컷 - 컷이 줄을 넘어가면 줄마다 제 몫만 같은 id로 표시한다. 전에는 컷 전체를 시작 줄에
+    # 찍고 다음 줄에서 그 단어들을 평문으로 또 찍어, 이미 잘린 말이 "남아 있는 말"로 보여 missed_cut으로 되돌아왔다
+    cut_of: dict[int, dict] = {}
+    for c in sorted(final_cuts, key=lambda c: c["wi_start"]):
+        for wi in range(c["wi_start"], c["wi_end"]):
+            cut_of.setdefault(wi, c)
 
-    lines = split_lines(words)
     out = []
-    for ln in lines:
-        seg = words[ln["wi_start"]:ln["wi_end"] + 1]
+    for ln in split_lines(words):
         pieces = []
-        i = 0
-        while i < len(seg):
-            wi = seg[i]["wi"]
-            if wi in cut_at_start:
-                c = cut_at_start[wi]
-                text = " ".join(w["text"] for w in words[c["wi_start"]:c["wi_end"]])
-                pieces.append(f"⟦CUT id={c['cut_id']} flag={c.get('flag') or '없음'}⟧{text}⟦/CUT⟧")
-                i += c["wi_end"] - wi
-            else:
-                pieces.append(seg[i]["text"])
-                i += 1
-        out.append(f"[{ln['wi_start']}-{ln['wi_end']}] {' '.join(pieces)}")
+        for c, group in groupby(words[ln["wi_start"]:ln["wi_end"] + 1], key=lambda w: cut_of.get(w["wi"])):
+            text = " ".join(w["text"] for w in group)
+            pieces.append(f"⟦CUT id={c['cut_id']} flag={c.get('flag') or '없음'}⟧{text}⟦/CUT⟧" if c else text)
+        # 줄 표시는 반열림(끝 번호는 다음 줄 첫 단어) - 줄을 통째로 자르라는 답이 그 표시를 그대로 쓰면 마지막 단어까지 잘리게
+        out.append(f"[{ln['wi_start']}-{ln['wi_end'] + 1}] {' '.join(pieces)}")
     return "\n".join(out)
 
 
