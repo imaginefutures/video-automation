@@ -13,6 +13,7 @@ Usage:
 """
 from __future__ import annotations
 import argparse
+import json
 from pathlib import Path
 
 from pydantic import BaseModel
@@ -59,6 +60,39 @@ def segments_from_ends(ends: list[int], sents: list[dict], duration: float, amap
 
 def valid_ends(ends: list[int], n_sents: int) -> bool:
     return bool(ends) and all(0 <= e < n_sents for e in ends) and all(a < b for a, b in zip(ends, ends[1:]))
+
+
+# ------------------------------------------------------------------ 편 경계 결정 (화면·내보내기·인트로가 같이 씀)
+
+def load_decisions(work: Path) -> dict:
+    """사용자가 고친 경계(work/split_decisions.json), 없으면 제안(segments.json) 그대로."""
+    p = work / "split_decisions.json"
+    if p.exists():
+        return json.loads(p.read_text())
+    segs = json.loads((work / "segments.json").read_text())["segments"]
+    return {"ends": [s["end_sent"] for s in segs], "titles": [s.get("title", "") for s in segs], "text_edits": {}}
+
+
+def parse_ends(raw: list, n_sents: int) -> list[int]:
+    """화면이 보낸 편 끝 문장 목록 - 마지막 편이 마지막 문장까지 덮어야 한다."""
+    ends = [int(e) for e in raw]
+    if not valid_ends(ends, n_sents) or ends[-1] != n_sents - 1:
+        raise ValueError("경계 목록이 올바르지 않습니다")
+    return ends
+
+
+def episode_range(ends: list[int], k: int) -> tuple[int, int]:
+    """k번째(0부터) 편의 첫·끝 문장 번호."""
+    return (ends[k - 1] + 1 if k else 0), ends[k]
+
+
+def sentence_text(sents: list[dict], i: int, edits: dict) -> str:
+    """대본 글자를 고친 문장이면 고친 글자. edits 키는 문장 번호 문자열(JSON)이다."""
+    return edits.get(str(i), sents[i]["text"])
+
+
+def episode_text(sents: list[dict], start: int, end: int, edits: dict) -> str:
+    return " ".join(sentence_text(sents, i, edits) for i in range(start, end + 1))
 
 
 # --------------------------------------------------------------------------------- 결정론적 분할 (대체 경로)

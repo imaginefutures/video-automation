@@ -13,29 +13,25 @@ Usage:
 from __future__ import annotations
 import argparse
 import json
-import os
 import re
 import subprocess
 import threading
 import traceback
-import webbrowser
 import zipfile
-from urllib.parse import parse_qs, quote, urlsplit
+from urllib.parse import quote
 from datetime import datetime
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from common import PROJECT_ROOT, edit_dir, load_env, print_client_error, source_media, write_json
+from common import WEB_DIR, edit_dir, home_port, load_env, print_client_error, source_media, write_json
+from http_util import BaseHandler, MEDIA_SOCKET_TIMEOUT, run_server
 from audio_map import load_audio_map
-from propose_segments import retitle, segments_from_ends, valid_ends
+from propose_segments import episode_range, episode_text, load_decisions, parse_ends, retitle, segments_from_ends, valid_ends
 import assets_lib
 from split_export import INTRO_SEC, OUTRO_SEC, ExportCancelled, export as run_export, intro_paths
 from split_intro import edit as edit_intro, generate as generate_intro, image_file as intro_file, load_candidates as intro_candidates
 from split_refine import load_cache as load_refined, refine_all
 from split_run import resolve_folder
 from split_sentences import load_sentences
-
-WEB = PROJECT_ROOT / "web"
 
 
 class Project:
@@ -109,14 +105,8 @@ class Project:
             raise ValueError("없는 파일입니다")
         return self.out / name
 
-    def proposal_decisions(self) -> dict:
-        segs = self.proposal["segments"]
-        return {"ends": [s["end_sent"] for s in segs], "titles": [s.get("title", "") for s in segs], "text_edits": {}}
-
     def decisions(self) -> dict:
-        if self.decisions_path.exists():
-            return json.loads(self.decisions_path.read_text())
-        return self.proposal_decisions()
+        return load_decisions(self.work)
 
     def refine_async(self, ends: list[int]) -> None:
         """새로 생긴 경계만 화면 신호로 다듬는다 - 경계 하나에 0.5초 남짓이라 저장 응답을 막지 않게 뒤에서."""
@@ -148,13 +138,13 @@ class Project:
             "intro_candidates": intro_candidates(self.folder), "outro": assets_lib.outro_path() is not None,
             "intro_sec": INTRO_SEC, "outro_sec": OUTRO_SEC,
             # 홈 서버가 띄웠으면 그 포트를 물려받는다 (컷편집 server.py와 같은 방식)
-            "home_port": int(os.environ.get("VIDEO_CUT_HOME_PORT") or 8764),
+            "home_port": home_port(),
         }
 
     def save(self, dec: dict) -> dict:
-        ends, titles = [int(e) for e in dec["ends"]], [str(t)[:80] for t in dec["titles"]]
         n = len(self.sents)
-        if not valid_ends(ends, n) or ends[-1] != n - 1 or len(titles) != len(ends):
+        ends, titles = parse_ends(dec["ends"], n), [str(t)[:80] for t in dec["titles"]]
+        if len(titles) != len(ends):
             raise ValueError("경계 목록이 올바르지 않습니다")
         edits = {str(int(k)): str(v) for k, v in (dec.get("text_edits") or {}).items()
                  if 0 <= int(k) < n and str(v).strip() and str(v) != self.sents[int(k)]["text"]}
@@ -174,15 +164,9 @@ class Project:
 
     def auto_titles(self, dec: dict) -> list[str]:
         """화면의 지금 상태(저장 전이어도)로 편별 대본을 만들어 제목을 다시 짓는다."""
-        ends = [int(e) for e in dec["ends"]]
-        n = len(self.sents)
-        if not valid_ends(ends, n) or ends[-1] != n - 1:
-            raise ValueError("경계 목록이 올바르지 않습니다")
-        edits = {int(k): str(v) for k, v in (dec.get("text_edits") or {}).items()}
-        texts, start = [], 0
-        for e in ends:
-            texts.append(" ".join(edits.get(i, self.sents[i]["text"]) for i in range(start, e + 1)))
-            start = e + 1
+        ends = parse_ends(dec["ends"], len(self.sents))
+        edits = self._edits(dec)
+        texts = [episode_text(self.sents, *episode_range(ends, k), edits) for k in range(len(ends))]
         titles = retitle(self.folder, texts)
         self.log("auto_titles")
         return titles
@@ -193,9 +177,8 @@ class Project:
         ends = [int(e) for e in dec["ends"]]
         if not valid_ends(ends, len(self.sents)) or not 0 <= k < len(ends):
             raise ValueError("편 번호가 올바르지 않습니다")
-        start, end = (ends[k - 1] + 1 if k else 0), ends[k]
-        edits = {int(a): str(b) for a, b in (dec.get("text_edits") or {}).items()}
-        text = " ".join(edits.get(i, self.sents[i]["text"]) for i in range(start, end + 1))
+        start, end = episode_range(ends, k)
+        text = episode_text(self.sents, start, end, self._edits(dec))
         entry = generate_intro(self.folder, start, end, str(dec["titles"][k] or "").strip(), text,
                                str(body.get("hint") or ""))
         self.log("intro_generate")
@@ -207,10 +190,15 @@ class Project:
         ends = [int(e) for e in dec["ends"]]
         if not valid_ends(ends, len(self.sents)) or not 0 <= k < len(ends):
             raise ValueError("편 번호가 올바르지 않습니다")
-        start, end = (ends[k - 1] + 1 if k else 0), ends[k]
+        start, end = episode_range(ends, k)
         entry = edit_intro(self.folder, start, end, str(body.get("file") or ""), str(body.get("instruction") or ""))
         self.log("intro_edit")
         return {"key": f"{start}-{end}", **entry}
+
+    @staticmethod
+    def _edits(dec: dict) -> dict[str, str]:
+        """화면이 보낸 대본 수정 - 키를 문장 번호 문자열로 맞춘다(저장된 결정과 같은 모양)."""
+        return {str(int(k)): str(v) for k, v in (dec.get("text_edits") or {}).items()}
 
     def reset(self) -> None:
         self.decisions_path.unlink(missing_ok=True)
@@ -223,112 +211,85 @@ class Project:
                                ensure_ascii=False) + "\n")
 
 
-class Handler(BaseHTTPRequestHandler):
+class Handler(BaseHandler):
     project: Project
-
-    def log_message(self, format, *args):  # noqa: A002 - stdlib signature
-        pass
+    timeout = MEDIA_SOCKET_TIMEOUT  # 탐색을 연달아 해도 재생이 멈추지 않게 - http_util 참고
 
     def do_GET(self):
         path = self.path.split("?")[0]
         if path == "/":
-            return self._file(WEB / "split.html", "text/html; charset=utf-8")
+            return self.send_html(WEB_DIR / "split.html")
+        if path == "/favicon.ico":
+            return self.send_no_content()
+        if path.startswith("/static/"):
+            return self.send_static(WEB_DIR, path[len("/static/"):])
         if path == "/api/state":
-            return self._json(self.project.state())
+            return self.send_json(self.project.state())
         if path == "/media":
-            return self._media()
+            return self.send_range(self.project.media)
         if path == "/api/segments":
-            return self._json({"segments": self.project.computed(self.project.decisions())})
+            return self.send_json({"segments": self.project.computed(self.project.decisions())})
         if path == "/api/export/status":
-            return self._json(self.project.export_status())
+            return self.send_json(self.project.export_status())
         if path == "/api/export/file":
-            name = (parse_qs(urlsplit(self.path).query).get("name") or [""])[0]
+            name = self.query("name")
             try:
                 return self._download(self.project.out_file(name), name)
             except ValueError as e:
-                return self._json({"error": str(e)}, 404)
+                return self.send_json({"error": str(e)}, 404)
         if path == "/api/export/zip":
             return self._zip()
         if path == "/api/intro/img":
-            name = (parse_qs(urlsplit(self.path).query).get("f") or [""])[0]
             try:
-                f = intro_file(self.project.folder, name)
+                f = intro_file(self.project.folder, self.query("f"))
             except ValueError:
                 return self.send_error(404)
-            return self._file(f, "image/jpeg" if f.suffix == ".jpg" else "image/png")
+            return self.send_file(f, "image/jpeg" if f.suffix == ".jpg" else "image/png")
         self.send_error(404)
 
     def do_POST(self):
         load_env()  # 이 서버가 뜬 뒤 환경설정에서 키를 바꿨을 수 있다 (common.load_env 참고)
         path = self.path.split("?")[0]
-        if path == "/api/client_error":
-            print_client_error(self._body())
-            return self._json({"ok": True})
         try:
+            if path == "/api/client_error":
+                print_client_error(self.json_body())
+                return self.send_json({"ok": True})
             if path == "/api/save":
-                dec = self.project.save(self._body())
-                return self._json({"decisions": dec, "segments": self.project.computed(dec)})
+                dec = self.project.save(self.json_body())
+                return self.send_json({"decisions": dec, "segments": self.project.computed(dec)})
+            # LLM·이미지 API 실패는 화면에 그대로 알린다(502) - 입력 오류(ValueError)는 아래에서 400
             if path == "/api/titles":
-                try:
-                    return self._json({"titles": self.project.auto_titles(self._body())})
-                except ValueError:
-                    raise
-                except Exception as e:  # noqa: BLE001 - LLM·네트워크 실패는 화면에 그대로 알린다
-                    traceback.print_exc()  # 로그 공유로 받았을 때 원인 줄까지 보이게
-                    return self._json({"error": f"제목을 짓지 못했습니다: {e}"}, 502)
+                return self._external(lambda: {"titles": self.project.auto_titles(self.json_body())}, "제목을 짓지")
             if path == "/api/intro/generate":
-                try:
-                    return self._json(self.project.make_intro(self._body()))
-                except ValueError:
-                    raise
-                except Exception as e:  # noqa: BLE001 - LLM·이미지 API 실패는 화면에 그대로 알린다
-                    traceback.print_exc()  # 로그 공유로 받았을 때 원인 줄까지 보이게
-                    return self._json({"error": f"인트로를 만들지 못했습니다: {e}"}, 502)
+                return self._external(lambda: self.project.make_intro(self.json_body()), "인트로를 만들지")
             if path == "/api/intro/edit":
-                try:
-                    return self._json(self.project.edit_intro(self._body()))
-                except ValueError:
-                    raise
-                except Exception as e:  # noqa: BLE001
-                    traceback.print_exc()
-                    return self._json({"error": f"인트로를 고치지 못했습니다: {e}"}, 502)
+                return self._external(lambda: self.project.edit_intro(self.json_body()), "인트로를 고치지")
             if path == "/api/export":
                 self.project.start_export()
-                return self._json(self.project.export_status())
+                return self.send_json(self.project.export_status())
             if path == "/api/export/cancel":
                 self.project.cancel_export()
-                return self._json({"ok": True})
+                return self.send_json({"ok": True})
             if path == "/api/export/reveal":
                 subprocess.run(["open", str(self.project.out)], check=False)
-                return self._json({"ok": True})
+                return self.send_json({"ok": True})
             if path == "/api/reset":
                 self.project.reset()
-                return self._json(self.project.state())
+                return self.send_json(self.project.state())
         except (ValueError, KeyError, TypeError) as e:
-            return self._json({"error": str(e)}, 400)
+            return self.send_json({"error": str(e)}, 400)
         self.send_error(404)
 
-    def _body(self) -> dict:
-        n = int(self.headers.get("Content-Length") or 0)
-        return json.loads(self.rfile.read(n) or b"{}")
-
-    def _json(self, data, status: int = 200):
-        body = json.dumps(data, ensure_ascii=False).encode()
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(body)
-
-    def _file(self, path: Path, ctype: str):
-        data = path.read_bytes()
-        self.send_response(200)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(data)
+    def _external(self, fn, what: str):
+        """바깥 서비스(LLM·이미지 API)를 부르는 동작. 입력 오류(ValueError 등)는 그대로 올려 400으로,
+        그 밖의 실패는 "…못했습니다: 원인"으로 502."""
+        try:
+            return self.send_json(fn())
+        except (ValueError, KeyError, TypeError):
+            raise
+        except Exception as e:  # noqa: BLE001
+            traceback.print_exc()  # 로그 공유로 받았을 때 원인 줄까지 보이게
+            return self.send_json({"error": f"{what} 못했습니다: {e}"}, 502)
 
     def _attach_header(self, name: str) -> str:
         return f"attachment; filename*=UTF-8''{quote(name)}"
@@ -352,7 +313,7 @@ class Handler(BaseHTTPRequestHandler):
         만들지 않고 바로 흘려보낸다 - 수 GB를 디스크에 한 번 더 쓰지 않게."""
         info = self.project.export_info()
         if not info:
-            return self._json({"error": "아직 내보내지 않았습니다"}, 404)
+            return self.send_json({"error": "아직 내보내지 않았습니다"}, 404)
         self.send_response(200)
         self.send_header("Content-Type", "application/zip")
         self.send_header("Content-Disposition", self._attach_header(f"{self.project.folder.name}_분할.zip"))
@@ -368,50 +329,10 @@ class Handler(BaseHTTPRequestHandler):
             pass
         self.close_connection = True
 
-    def _media(self):
-        """Range 지원 - 없으면 <video>가 탐색(seek)을 못 한다."""
-        path = self.project.media
-        size = path.stat().st_size
-        rng = self.headers.get("Range")
-        start, end, status = 0, size - 1, 200
-        if rng and rng.startswith("bytes="):
-            a, _, b = rng[6:].partition("-")
-            start = int(a) if a else max(0, size - int(b))
-            end = min(int(b) if (a and b) else end, size - 1)
-            status = 206
-        length = end - start + 1
-        self.send_response(status)
-        self.send_header("Content-Type", "video/mp4")
-        self.send_header("Accept-Ranges", "bytes")
-        self.send_header("Content-Length", str(length))
-        if status == 206:
-            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
-        self.end_headers()
-        with open(path, "rb") as f:
-            f.seek(start)
-            remaining = length
-            try:
-                while remaining > 0:
-                    chunk = f.read(min(1 << 20, remaining))
-                    if not chunk:
-                        break
-                    self.wfile.write(chunk)
-                    remaining -= len(chunk)
-            except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
-                pass  # 브라우저가 다른 위치로 탐색하며 끊은 요청 - 정상
-
 
 def serve(folder: Path, port: int, open_browser: bool) -> None:
     Handler.project = Project(folder)
-    httpd = ThreadingHTTPServer(("127.0.0.1", port), Handler)
-    url = f"http://127.0.0.1:{port}/"
-    print(f"분할 화면: {url}   (folder: {folder})")
-    if open_browser:
-        webbrowser.open(url)
-    try:
-        httpd.serve_forever()
-    except KeyboardInterrupt:
-        print("\nstopped")
+    run_server(Handler, port, open_browser, "분할 화면", f"   (folder: {folder})")
 
 
 def main() -> None:

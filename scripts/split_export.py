@@ -32,7 +32,7 @@ from typing import Callable
 import assets_lib
 from common import edit_dir, source_media, write_json
 from audio_map import load_audio_map
-from propose_segments import segments_from_ends
+from propose_segments import load_decisions, segments_from_ends, sentence_text
 from split_sentences import load_sentences
 
 FADE_SEC = 0.03
@@ -78,18 +78,10 @@ def has_videotoolbox() -> bool:
     return "h264_videotoolbox" in out
 
 
-def load_decisions(work: Path) -> dict:
-    p = work / "split_decisions.json"
-    if p.exists():
-        return json.loads(p.read_text())
-    segs = json.loads((work / "segments.json").read_text())["segments"]
-    return {"ends": [s["end_sent"] for s in segs], "titles": [s.get("title", "") for s in segs], "text_edits": {}}
-
-
 def script_text(title: str, seg: dict, sents: list[dict], edits: dict) -> str:
     paras, cur = [], []
     for i in range(seg["start_sent"], seg["end_sent"] + 1):
-        cur.append(edits.get(str(i), sents[i]["text"]))
+        cur.append(sentence_text(sents, i, edits))
         if sents[i]["gap_after"] >= PARAGRAPH_GAP_SEC and i != seg["end_sent"]:
             paras.append(" ".join(cur)); cur = []
     if cur:
@@ -137,7 +129,7 @@ def srt_text(seg: dict, sents: list[dict], edits: dict, offset: float) -> str:
     for i in range(seg["start_sent"], seg["end_sent"] + 1):
         t0 = min(hi, max(lo, sents[i]["start"] - seg["start"] + offset))
         t1 = min(hi, max(t0, sents[i]["end"] - seg["start"] + offset))
-        parts = chunk_text(edits.get(str(i), sents[i]["text"]))
+        parts = chunk_text(sentence_text(sents, i, edits))
         total, span = sum(len(x) for x in parts) or 1, t1 - t0
         for part in parts:
             d = span * len(part) / total

@@ -13,9 +13,7 @@ Usage:
 from __future__ import annotations
 import argparse
 import copy
-import getpass
 import json
-import mimetypes
 import os
 import re
 import subprocess
@@ -23,12 +21,10 @@ import sys
 import threading
 import traceback
 import time
-import webbrowser
 from datetime import datetime
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from common import load_env, video_dir, edit_dir, source_media, load_transcript, words_only, write_json, read_pipeline_status, pipeline_log_tail, ensure_project_python, pid_alive, spawn_logged, is_insert_only, client_error_fields, print_client_error
+from common import PROJECT_ROOT, WEB_DIR, home_port, user_id, user_data_dir, load_env, video_dir, edit_dir, source_media, load_transcript, words_only, write_json, read_pipeline_status, pipeline_log_tail, ensure_project_python, pid_alive, spawn_logged, is_insert_only, client_error_fields, print_client_error
 if __name__ == "__main__":
     ensure_project_python()  # 아래 audio_map 등이 numpy를 import하므로 그 전에 - common.py 참고
 from build_edl import compute_kept_segments, BOUNDARY_PAD_SEC
@@ -39,8 +35,9 @@ import audio_map as am
 import migrate
 import redetect
 from inserts import InsertStore
+from http_util import BaseHandler, BadRequest, MEDIA_SOCKET_TIMEOUT, run_server
+from review_state import block_status, decided_by_counts, display_route, review_seconds
 
-WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 
 # ----------------------------------------------------------------------------- (removed) personalization
 #
@@ -66,16 +63,10 @@ VIEWER_LABEL_KO = {"jump": "끊김", "unclear": "이해불가", "rushed": "급�
                     "dragging": "늘어짐", "repetition": "반복", "boring": "지루함"}
 
 
-def user_id() -> str:
-    return os.environ.get("VIDEO_CUT_USER") or getpass.getuser()
-
-
 def history_path() -> Path:
     """백로그/R1-결과-영수증.md: 확정마다 한 줄씩 쌓이는 채널 전체 기록 - 영상을 넘어서므로
     사용자 홈(~/.video-cut/)에 둔다."""
-    d = Path.home() / ".video-cut"
-    d.mkdir(parents=True, exist_ok=True)
-    return d / "history.jsonl"
+    return user_data_dir() / "history.jsonl"
 
 
 # ----------------------------------------------------------------------------- session
@@ -147,7 +138,7 @@ class Session:
         candidates = []
         for i, item in enumerate(self.ng):
             clf = item.get("llm_classification") or {}
-            if clf.get("case") != case or self._display_route(item) != "REVIEW":
+            if clf.get("case") != case or display_route(item) != "REVIEW":
                 continue
             if self.decisions["ng"].get(str(i), {}).get("by") == "user":
                 continue  # already decided by the user - not something to auto-fill
@@ -206,18 +197,6 @@ class Session:
             capture_output=True, text=True).stdout
         s = json.loads(out)["streams"][0]
         return {"width": s["width"], "height": s["height"], "frame_rate": s["r_frame_rate"]}
-
-    def _display_route(self, item: dict) -> str:
-        """Translate the 2026-09-29 max-delete route/flag pair (route: CUT/KEEP, flag:
-        None/"restore") back into the review UI's original three-way AUTO_SAFE/REVIEW/KEEP
-        vocabulary, so the browser and its stored decisions.json keep working unchanged while
-        the pipeline itself now reasons in route+flag (docs/기획/01-처리-과정.md). A restore
-        candidate IS today's REVIEW queue item; the UI redesign that shows flag-specific detail
-        is separate follow-up work."""
-        route = item.get("route")
-        if route == "KEEP":
-            return "KEEP"
-        return "REVIEW" if item.get("flag") == "restore" else "AUTO_SAFE"
 
     # ---- docs/기획/05-검토-화면.md 2장/3장: 두 층 큐 + PD·시청자 배지 + 번호 키 대안
     #
@@ -293,7 +272,7 @@ class Session:
     def _review_meta(self, i: int, item: dict) -> dict | None:
         """None for anything not in the restore-candidate queue (AUTO_SAFE/KEEP) - those never
         show a card at all, so they need no layer/badge/alt computation."""
-        if self._display_route(item) != "REVIEW":
+        if display_route(item) != "REVIEW":
             return None
         sig = self._review_signals(item.get("route_reason") or "")
         pd_badge = sig["pd"]
@@ -469,26 +448,16 @@ class Session:
         gaps_dict.clear()
         gaps_dict.update(migrated)
 
-    def _block_status(self, b: dict) -> str:
-        bd = self.decisions["blocks"].get(str(b["id"]))
-        if not bd:
-            return "pending"
-        if bd.get("skipped"):
-            return "skipped"
-        if not bd.get("decided"):
-            return "pending"
-        return "done_cut" if bd.get("approved") else "done_keep"
-
     def _review_estimate(self) -> dict:
         """docs/기획/05-검토-화면.md 2.3절: "검토 8건 · 예상 4분   빠른 확인 23건 (2분 릴)" - 두
         층을 따로 센다. 카드 유형별 평균 결정 시간(L2)이 아직 없어 판단 필요 카드는 20초로
         가정한다(사례가 쌓이면 history.jsonl 기반으로 바꿀 수 있다). 빠른 확인은 릴 재생 시간
         그대로(앞뒤 1.5초씩 이어붙이면 23건에 약 70초 - 같은 문서 4.3절 실측 어림값)."""
-        judge_ng = sum(1 for i, it in enumerate(self.ng) if self._display_route(it) == "REVIEW"
+        judge_ng = sum(1 for i, it in enumerate(self.ng) if display_route(it) == "REVIEW"
                        and self._review_meta_cache[i]["layer"] == "judge" and self._ng_status(i) == "pending")
-        quick_ng = sum(1 for i, it in enumerate(self.ng) if self._display_route(it) == "REVIEW"
+        quick_ng = sum(1 for i, it in enumerate(self.ng) if display_route(it) == "REVIEW"
                        and self._review_meta_cache[i]["layer"] == "quick" and self._ng_status(i) == "pending")
-        pending = judge_ng + sum(1 for b in self.blocks if self._block_status(b) == "pending")
+        pending = judge_ng + sum(1 for b in self.blocks if block_status(self.decisions["blocks"].get(str(b["id"]))) == "pending")
         return {"pending": pending, "estimated_sec": pending * 20,
                 "quick_pending": quick_ng, "quick_estimated_sec": round(quick_ng * 70 / 23)}
 
@@ -496,8 +465,7 @@ class Session:
         ng = {}
         for i, item in enumerate(self.ng):
             wi = self._ng_wi(i)
-            clf = item.get("llm_classification") or {}
-            disp = self._display_route(item)
+            disp = display_route(item)
             if disp == "AUTO_SAFE":
                 ng[str(i)] = {"action": "cut", "by": "auto", "skipped": False, "wi": wi, "locked": False}
                 continue
@@ -543,7 +511,7 @@ class Session:
             nd.setdefault("locked", False)
             # a REVIEW item still on the untouched 'auto' default follows the CURRENT default
             # (cut since 09-29) - older sessions saved it as keep; anything the user decided stays
-            if nd.get("by") == "auto" and self._display_route(self.ng[int(k)]) == "REVIEW":
+            if nd.get("by") == "auto" and display_route(self.ng[int(k)]) == "REVIEW":
                 nd["action"] = v["action"]
         for k, v in defaults["blocks"].items():
             bd = saved.setdefault("blocks", {}).setdefault(k, v)
@@ -672,7 +640,7 @@ class Session:
             dec = d["ng"].get(str(i), {})
             if dec.get("action") == "cut":
                 tag = "cut:ng"
-            elif self._display_route(item) == "REVIEW" and dec.get("by") not in ("user", "pattern_suggestion"):
+            elif display_route(item) == "REVIEW" and dec.get("by") not in ("user", "pattern_suggestion"):
                 tag = "review"
             else:
                 tag = "keep"
@@ -718,7 +686,7 @@ class Session:
             "words": [{"wi": w["wi"], "t": w["text"], "s": w["start"], "e": w["end"], "spk": w.get("speaker_id")}
                       for w in self.words],
             "ng": [{"i": i, "start": it["start"], "end": it["end"], "wi_start": it["raw_word_index_start"],
-                    "wi_end": it["raw_word_index_end"], "label": it["label"], "route": self._display_route(it),
+                    "wi_end": it["raw_word_index_end"], "label": it["label"], "route": display_route(it),
                     "route_reason": it.get("route_reason", ""), "text": it.get("deleted_text", ""),
                     "clf": it.get("llm_classification"),
                     "review": self._review_meta_cache[i]} for i, it in enumerate(self.ng)],
@@ -1058,20 +1026,6 @@ class Session:
 
     # ---- R1: 결과 영수증 + history.jsonl (백로그/R1-결과-영수증.md)
 
-    def review_started_at(self):
-        """actions.log의 첫 'decision' 이벤트 시각 - 검토 시간 계산용. 결정이 하나도 없으면
-        (예: 정답지 대조로 확정한 경우, 09-29 결정-이력 참고) None."""
-        if not self.log_path.exists():
-            return None
-        for line in self.log_path.read_text().splitlines():
-            try:
-                rec = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if rec.get("event") == "decision":
-                return datetime.fromisoformat(rec["at"])
-        return None
-
     def receipt(self, spans: list[dict]) -> dict:
         """confirm() 시점의 요약 - 확정 모달과 history.jsonl 양쪽이 이 하나의 계산을 공유한다."""
         d = self.decisions
@@ -1084,28 +1038,20 @@ class Session:
                          if d["blocks"].get(str(b["id"]), {}).get("approved")
                          and d["blocks"][str(b["id"])]["lines"].get(str(ln["id"])) == "delete")
         cuts_manual = sum(1 for ov in d["overrides"] if ov["op"] == "cut")
-        flagged = sum(1 for it in self.ng if self._display_route(it) == "REVIEW")
-        restored = sum(1 for i, it in enumerate(self.ng) if self._display_route(it) == "REVIEW"
+        flagged = sum(1 for it in self.ng if display_route(it) == "REVIEW")
+        restored = sum(1 for i, it in enumerate(self.ng) if display_route(it) == "REVIEW"
                        and d["ng"].get(str(i), {}).get("action") == "keep")
         # docs/기획/05-검토-화면.md 6.2절 영수증: "내 결정 복원 2/8건 · 빠른 확인 23건 통과" - 두
         # 층을 나눠서 보여준다("flagged"/"restored"는 하위 호환을 위해 전체 합으로 그대로 둔다).
-        judge_flagged = sum(1 for i, it in enumerate(self.ng) if self._display_route(it) == "REVIEW"
+        judge_flagged = sum(1 for i, it in enumerate(self.ng) if display_route(it) == "REVIEW"
                             and self._review_meta_cache[i]["layer"] == "judge")
-        judge_restored = sum(1 for i, it in enumerate(self.ng) if self._display_route(it) == "REVIEW"
+        judge_restored = sum(1 for i, it in enumerate(self.ng) if display_route(it) == "REVIEW"
                              and self._review_meta_cache[i]["layer"] == "judge"
                              and d["ng"].get(str(i), {}).get("action") == "keep")
-        quick_total = sum(1 for i, it in enumerate(self.ng) if self._display_route(it) == "REVIEW"
+        quick_total = sum(1 for i, it in enumerate(self.ng) if display_route(it) == "REVIEW"
                           and self._review_meta_cache[i]["layer"] == "quick")
-        by_counts: dict[str, int] = {}
-        for v in d["ng"].values():
-            by_counts[v.get("by", "auto")] = by_counts.get(v.get("by", "auto"), 0) + 1
-        started = self.review_started_at()
-        review_sec = None
-        # by='gold'(정답지 대조 확정, 09-29 결정)가 하나라도 섞여 있으면 actions.log의 첫
-        # 'decision' 이벤트는 진짜 이번 검토 세션의 시작이 아닐 수 있다(예: 예전 개발 중 테스트
-        # 클릭) - 그런 시간차를 review_sec으로 잘못 보여주느니 아예 null로 둔다.
-        if started and d.get("confirmed_at") and not by_counts.get("gold"):
-            review_sec = round((datetime.fromisoformat(d["confirmed_at"]) - started).total_seconds())
+        by_counts = decided_by_counts(d["ng"])
+        review_sec = review_seconds(d, self.log_path)
         seams = self._load("seams.json", {"seams": []}).get("seams", [])
         seam_flag_rate = round(sum(1 for s in seams if s.get("flag")) / len(seams), 3) if seams else None
         # R8(백로그/R8-실패-대응.md) "영상당 처리 비용 추정" - scripts/common.py log_llm_usage()가
@@ -1238,32 +1184,13 @@ def _subtract(spans: list[dict], s: float, e: float) -> list[dict]:
 
 # ----------------------------------------------------------------------------- http
 
-class Handler(BaseHTTPRequestHandler):
+class Handler(BaseHandler):
     session: Session | None = None  # None until transcript.json exists - see _try_build_session/serve()
     folder: Path  # set once in serve(); needed to read pipeline_status.json while session is None
-    # A cut-heavy stretch makes the player seek rapidly (jump past each short cut in turn);
-    # each seek aborts the in-flight /media request and opens a new one. Without a timeout, a
-    # thread whose client already moved on can sit forever blocked on wfile.write() (the socket
-    # never drains because nobody's reading any more), and enough of those piling up under a
-    # long skip run is what left playback stuck - "playing" forever at one frozen timestamp
-    # with no error anywhere (2026-09-29 fix). This bounds that: the thread gives up and frees
-    # the connection instead of hanging, so a fresh request for the same range succeeds.
-    timeout = 10
-
-    def log_message(self, fmt, *args):
-        # 조용히: /media 범위 요청과 진행 화면의 1초 간격 /api/status 폴링은 끊임없는 잡음이다 -
-        # 10-06: 폴링 줄이 server.log를 덮어 정작 서버가 죽은 이유(맨 끝 traceback)를 못 찾았다.
-        req = str(args[0] if args else "")
-        if "/media" not in req and "/api/status" not in req:
-            super().log_message(fmt, *args)
-
-    def _json(self, obj, status=200):
-        body = json.dumps(obj, ensure_ascii=False).encode()
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+    timeout = MEDIA_SOCKET_TIMEOUT  # 짧은 컷 구간의 연속 탐색에 재생이 멈추지 않게 - http_util 참고
+    # /media 범위 요청과 진행 화면의 1초 간격 /api/status 폴링은 끊임없는 잡음이다 -
+    # 10-06: 폴링 줄이 server.log를 덮어 정작 서버가 죽은 이유(맨 끝 traceback)를 못 찾았다.
+    QUIET = ("/media", "/api/status")
 
     def do_GET(self):
         path = self.path.split("?")[0]
@@ -1272,257 +1199,196 @@ class Handler(BaseHTTPRequestHandler):
         # starts, see run.py/serve()).
         if path in ("/", "/index.html"):
             if self.session is not None and is_insert_only(self.folder):  # 완성본 프로젝트엔 컷 검토가 없다
-                self.send_response(302)
-                self.send_header("Location", "/insert")
-                self.end_headers()
-                return
-            return self._file(WEB_DIR / "index.html", "text/html; charset=utf-8")
+                return self.send_redirect("/insert")
+            return self.send_html(WEB_DIR / "index.html")
         if path == "/insert":
-            return self._file(WEB_DIR / "insert.html", "text/html; charset=utf-8")
+            return self.send_html(WEB_DIR / "insert.html")
         if path == "/favicon.ico":
-            self.send_response(204)
-            self.end_headers()
-            return
+            return self.send_no_content()
         if path.startswith("/static/"):
-            f = WEB_DIR / path[len("/static/"):]
-            if f.is_file():
-                return self._file(f, mimetypes.guess_type(str(f))[0] or "application/octet-stream")
-            return self.send_error(404)
+            return self.send_static(WEB_DIR, path[len("/static/"):])
         if path == "/api/status":
             if self.session is not None:
-                return self._json({"ready": True, "render": self.session.render_status,
-                                   "cut_spans": self.session.cut_spans(), "insert_only": is_insert_only(self.folder)})
-            return self._json({"ready": False, "insert_only": is_insert_only(self.folder), **_pipeline_status(self.folder)})
+                return self.send_json({"ready": True, "render": self.session.render_status,
+                                       "cut_spans": self.session.cut_spans(), "insert_only": is_insert_only(self.folder)})
+            return self.send_json({"ready": False, "insert_only": is_insert_only(self.folder), **_pipeline_status(self.folder)})
         if self.session is None:  # everything below needs a built Session
-            return self._json({"ok": False, "ready": False, "error": "아직 처리 중입니다"}, 503)
+            return self.send_json({"ok": False, "ready": False, "error": "아직 처리 중입니다"}, 503)
         if path == "/api/session":
-            return self._json(self.session.payload())
+            return self.send_json(self.session.payload())
         if path == "/api/insert/state":
             self.session.inserts.maybe_auto_suggest()  # 처음 열 때 한 번 - 대본 전체 자리 제안
-            return self._json({**self.session.inserts.payload(), "home_port": home_port(),
-                               "confirmed_at": self.session.decisions.get("confirmed_at"),
-                               "insert_only": is_insert_only(self.folder)})
+            return self.send_json({**self.session.inserts.payload(), "home_port": home_port(),
+                                   "confirmed_at": self.session.decisions.get("confirmed_at"),
+                                   "insert_only": is_insert_only(self.folder)})
         if path == "/api/assets/file":  # 공통 자산(효과음) 듣기 - 관리는 홈 헤더 "공통 자산"
-            from urllib.parse import urlsplit, parse_qs
             import assets_lib
-            q = parse_qs(urlsplit(self.path).query)
             try:
-                f = assets_lib.path((q.get("kind") or [""])[0], (q.get("id") or [""])[0])
+                f = assets_lib.path(self.query("kind"), self.query("id"))
             except ValueError:
                 f = None
             if not f:
                 return self.send_error(404)
-            return self._file(f, mimetypes.guess_type(str(f))[0] or "audio/mpeg")
+            return self.send_file(f, fallback="audio/mpeg")
         if path == "/api/insert/style_preview":
-            from urllib.parse import urlsplit, parse_qs
-            q = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
+            q = self.query_dict()
             try:
                 png = self.session.inserts.style_preview(q.pop("key", ""), q)
             except (ValueError, KeyError) as e:
-                return self._json({"ok": False, "error": str(e)}, 400)
-            self.send_response(200)
-            self.send_header("Content-Type", "image/png")
-            self.send_header("Content-Length", str(len(png)))
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-            self.wfile.write(png)
-            return
+                return self.send_json({"ok": False, "error": str(e)}, 400)
+            return self.send_bytes(png, "image/png")
         if path == "/api/insert/file":
-            from urllib.parse import urlsplit, parse_qs
-            name = (parse_qs(urlsplit(self.path).query).get("f") or [""])[0]
             try:
-                f = self.session.inserts.file(name)
+                f = self.session.inserts.file(self.query("f"))
             except ValueError:
                 return self.send_error(404)
-            return self._file(f, mimetypes.guess_type(str(f))[0] or "image/png")
+            return self.send_file(f, fallback="image/png")
         if path == "/media":
-            return self._media()
+            return self.send_range(self.session.media)
         if path == "/api/waveform":
-            from urllib.parse import urlsplit, parse_qs
-            q = parse_qs(urlsplit(self.path).query)
             try:
-                start = max(0.0, float(q["start"][0]))
-                end = min(self.session.duration, float(q["end"][0]))
+                start = max(0.0, float(self.query("start")))
+                end = min(self.session.duration, float(self.query("end")))
                 # 인서트 "들어가는 자리"는 수십 초를 좌우 스크롤로 보여 줘 기본 320칸이면 뭉개진다
-                buckets = max(32, min(20000, int(q.get("buckets", ["320"])[0])))
-                return self._json(self.session.waveform(start, end, buckets))
+                buckets = max(32, min(20000, int(self.query("buckets", "320"))))
+                return self.send_json(self.session.waveform(start, end, buckets))
             except Exception as e:
                 traceback.print_exc()  # 로그 공유로 받았을 때 원인 줄까지 보이게
-                return self._json({"error": str(e)}, 400)
+                return self.send_json({"error": str(e)}, 400)
         self.send_error(404)
 
     def do_POST(self):
         load_env()  # 이 서버가 뜬 뒤 환경설정에서 키를 바꿨을 수 있다 (common.load_env 참고)
-        length = int(self.headers.get("Content-Length", 0))
-        if self.path.startswith("/api/insert/upload") and self.session is not None:
-            from urllib.parse import urlsplit, parse_qs, unquote
-            q = parse_qs(urlsplit(self.path).query)
-            try:
-                it = self.session.inserts.upload_asset((q.get("id") or [""])[0], unquote((q.get("name") or [""])[0]),
-                                                       self.rfile.read(length))
-                return self._json({"ok": True, "item": it})
-            except Exception as e:
-                traceback.print_exc()  # 로그 공유로 받았을 때 원인 줄까지 보이게
-                return self._json({"ok": False, "error": str(e)}, 400)
-        body = json.loads(self.rfile.read(length) or b"{}")
-        if self.path == "/api/client_error":  # 화면 오류를 조작 기록 사이에 남겨 직전에 뭘 눌렀는지 같이 보이게
+        path = self.path.split("?")[0]
+        try:
+            if path == "/api/insert/upload":
+                if self.session is None:
+                    return self.send_json({"ok": False, "ready": False, "error": "아직 처리 중입니다"}, 503)
+                try:
+                    it = self.session.inserts.upload_asset(self.query("id"), self.query("name"), self.read_body())
+                    return self.send_json({"ok": True, "item": it})
+                except Exception as e:
+                    traceback.print_exc()  # 로그 공유로 받았을 때 원인 줄까지 보이게
+                    return self.send_json({"ok": False, "error": str(e)}, 400)
+            body = self.json_body()
+        except BadRequest as e:
+            return self.send_json({"ok": False, "error": str(e)}, 400)
+        if path == "/api/client_error":  # 화면 오류를 조작 기록 사이에 남겨 직전에 뭘 눌렀는지 같이 보이게
             if self.session is not None:
                 self.session.log("client_error", **client_error_fields(body))
             else:
                 print_client_error(body)
-            return self._json({"ok": True})
-        if self.path in ("/api/pipeline/pause", "/api/pipeline/resume", "/api/pipeline/stop") and self.session is None:
+            return self.send_json({"ok": True})
+        if path in ("/api/pipeline/pause", "/api/pipeline/resume", "/api/pipeline/stop") and self.session is None:
             try:
-                return self._json({"ok": True, **_control_pipeline(self.folder, self.path.rsplit("/", 1)[1])})
+                return self.send_json({"ok": True, **_control_pipeline(self.folder, path.rsplit("/", 1)[1])})
             except ValueError as e:
-                return self._json({"ok": False, "error": str(e)}, 409)
-        if self.path == "/api/retry" and self.session is None:
+                return self.send_json({"ok": False, "error": str(e)}, 409)
+        if path == "/api/retry" and self.session is None:
             try:
-                return self._json({"ok": True, **_retry_pipeline(self.folder, self.server.server_address[1])})
+                return self.send_json({"ok": True, **_retry_pipeline(self.folder, self.server.server_address[1])})
             except ValueError as e:
-                return self._json({"ok": False, "error": str(e)}, 409)
+                return self.send_json({"ok": False, "error": str(e)}, 409)
         if self.session is None:  # R2: every POST endpoint mutates/reads a built Session
-            return self._json({"ok": False, "ready": False, "error": "아직 처리 중입니다"}, 503)
+            return self.send_json({"ok": False, "ready": False, "error": "아직 처리 중입니다"}, 503)
         try:
-            if self.path == "/api/decision":
-                with self.session.lock:
-                    self.session.apply(body)
-                return self._json({"ok": True, "cut_spans": self.session.cut_spans(),
-                                   "word_states": self.session.word_states(), "decisions": self.session.decisions,
-                                   "gap_view": self.session.gap_view(), "can_undo": self.session.can_undo(),
-                                   "can_redo": self.session.can_redo(), "undone": self.session.last_undo,
-                                   "suggestions": self.session.suggestions})
-            if self.path == "/api/suggestion":
-                with self.session.lock:
-                    self.session.apply_suggestion(int(body["id"]), bool(body["accept"]))
-                return self._json({"ok": True, "cut_spans": self.session.cut_spans(),
-                                   "word_states": self.session.word_states(), "decisions": self.session.decisions,
-                                   "can_undo": self.session.can_undo(), "can_redo": self.session.can_redo(),
-                                   "suggestions": self.session.suggestions})
-            if self.path == "/api/search":
-                query = (body.get("query") or "").strip()
-                if not query:
-                    return self._json({"ok": True, "matches": []})
-                matches = search_transcript(self.session.words, query)
-                return self._json({"ok": True, "matches": matches})
-            if self.path == "/api/confirm":
-                with self.session.lock:
-                    result = self.session.confirm()
-                return self._json({"ok": True, **result})
-            if self.path == "/api/redetect":
-                # 새 모델로 다시 분석 - 사용자가 버튼으로 직접 트리거(계획과 실행 분리 원칙,
-                # 자동으로는 절대 안 돎). edit/ng.json 등을 백업 후 처음부터 다시 만들고
-                # Session을 새로 만든다 - Session.__init__의 _reconcile_ng()/_reconcile_blocks()가
-                # 사람 결정(by=user/pattern_suggestion/gold)을 word-index 겹침으로 재배치한다.
-                folder = self.session.folder
-                with self.session.lock:
-                    backup_dir = redetect.redetect(folder, no_llm=bool(body.get("no_llm")))
-                    Handler.session = Session(folder)
-                return self._json({"ok": True, "backup": str(backup_dir) if backup_dir else None,
-                                   "cut_spans": self.session.cut_spans(), "word_states": self.session.word_states(),
-                                   "decisions": self.session.decisions, "gap_view": self.session.gap_view(),
-                                   "can_undo": self.session.can_undo(), "can_redo": self.session.can_redo(),
-                                   "review_estimate": self.session._review_estimate(),
-                                   "suggestions": self.session.suggestions})
-            if self.path == "/api/insert/create":
-                it = self.session.inserts.create(int(body["wi_start"]), int(body["wi_end"]))
-                return self._json({"ok": True, "item": it})
-            if self.path == "/api/insert/update":
-                res = self.session.inserts.update(str(body["id"]), str(body["action"]), body)
-                return self._json({"ok": True, "item": res})
-            if self.path == "/api/insert/export":
-                edl_path = self.session.edit / "edl.json"
-                if is_insert_only(self.folder):  # 완성본 - 잘린 곳 없는 한 덩어리
-                    write_json(edl_path, {"source_duration": self.session.duration, "boundary_pad_sec": 0,
-                                          "kept_segments": compute_kept_segments([], self.session.duration),
-                                          "cut_spans": [], "markers": []})
-                if not edl_path.exists():
-                    raise ValueError("컷편집을 먼저 확정하세요")
-                try:
-                    with self.session.lock:
-                        out = self.session.export_fcpxml(edl_path)
-                except Exception as e:  # 내보내기 실패도 원인과 해결 방법을 같이 보여 준다
-                    traceback.print_exc()  # 로그 공유로 받았을 때 원인 줄까지 보이게
-                    from inserts import explain_error
-                    info = explain_error(e, "FCP 내보내기")
-                    if isinstance(e, subprocess.CalledProcessError):
-                        info.update(title="FCPXML 파일을 만들지 못했어요",
-                                    hint="다시 시도하세요. 반복되면 '자세히'의 내용(서버 로그 edit/server.log)을 알려 주세요")
-                    return self._json({"ok": False, "error": info["title"], "error_info": info}, 400)
-                n = sum(1 for it in self.session.inserts.data["items"] if it["status"] == "approved")
-                return self._json({"ok": True, "fcpxml": str(out), "approved": n})
-            if self.path == "/api/insert/suggest/cancel":
-                self.session.inserts.cancel_suggest()
-                return self._json({"ok": True})
-            if self.path == "/api/insert/suggest":  # 추가 제안 - 있는 인서트는 그대로, 빈 구간에만 더한다
-                if (self.session.inserts.data.get("suggest") or {}).get("state") == "running":
-                    raise ValueError("이미 제안하는 중입니다")
-                threading.Thread(target=self.session.inserts.suggest_all, daemon=True).start()
-                return self._json({"ok": True})
-            if self.path == "/api/insert/style":  # 이 영상의 글자 스타일 조정 → 그 스타일 인서트 전부 다시 그림
-                key = str(body.get("key", ""))
-                res = self.session.inserts.set_style(key, None if body.get("reset") else body.get("values") or {})
-                return self._json({"ok": True, **res})
-            if self.path == "/api/insert/sfx_mix":  # 이 영상의 효과음 크기 (원본 말소리 대비 %)
-                return self._json({"ok": True, **self.session.inserts.set_sfx_mix(None if body.get("reset") else body.get("pct", 100))})
-            if self.path == "/api/insert/fonts":
-                import fonts
-                fonts.ensure_all()
-                return self._json({"ok": True, "fonts_missing": fonts.missing_labels(), "errors": fonts.last_errors()})
-            if self.path == "/api/insert/reveal":
-                subprocess.run(["open", "-R", str(self.session.folder / f"{self.session.name}.fcpxml")], check=False)
-                return self._json({"ok": True})
-            if self.path == "/api/log":
-                action = body.pop("action", "ui")
-                self.session.log(action, **body)
-                return self._json({"ok": True})
+            res = self._post(path, body)
         except Exception as e:  # surface to the UI instead of a silent 500
             traceback.print_exc()  # 로그 공유로 받았을 때 원인 줄까지 보이게
-            return self._json({"ok": False, "error": str(e)}, 400)
-        self.send_error(404)
+            return self.send_json({"ok": False, "error": str(e)}, 400)
+        if res is None:
+            return self.send_error(404)
+        status, payload = res if isinstance(res, tuple) else (200, res)
+        return self.send_json(payload, status)
 
-    def _file(self, path: Path, ctype: str):
-        data = path.read_bytes()
-        self.send_response(200)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(data)
+    def _review_state(self) -> dict:
+        """결정을 바꾼 뒤 화면이 다시 그리는 데 쓰는 상태 묶음."""
+        s = self.session
+        return {"ok": True, "cut_spans": s.cut_spans(), "word_states": s.word_states(), "decisions": s.decisions,
+                "can_undo": s.can_undo(), "can_redo": s.can_redo(), "suggestions": s.suggestions}
 
-    def _media(self):
-        """Range-aware file serving: without this the <video> element cannot seek."""
-        path = self.session.media
-        size = path.stat().st_size
-        rng = self.headers.get("Range")
-        start, end = 0, size - 1
-        status = 200
-        if rng and rng.startswith("bytes="):
-            a, _, b = rng[6:].partition("-")
-            start = int(a) if a else max(0, size - int(b))
-            end = int(b) if (a and b) else end
-            end = min(end, size - 1)
-            status = 206
-        length = end - start + 1
-        self.send_response(status)
-        self.send_header("Content-Type", "video/mp4")
-        self.send_header("Accept-Ranges", "bytes")
-        self.send_header("Content-Length", str(length))
-        if status == 206:
-            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
-        self.end_headers()
-        with open(path, "rb") as f:
-            f.seek(start)
-            remaining = length
-            try:
-                while remaining > 0:
-                    chunk = f.read(min(1 << 20, remaining))
-                    if not chunk:
-                        break
-                    self.wfile.write(chunk)
-                    remaining -= len(chunk)
-            except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
-                pass  # client already seeked elsewhere and abandoned this request - expected, not an error
+    def _post(self, path: str, body: dict):
+        """Session이 있는 POST 처리. 응답 dict(또는 (상태 코드, dict))를 돌려주고, 모르는 경로면 None."""
+        s = self.session
+        if path == "/api/decision":
+            with s.lock:
+                s.apply(body)
+            return {**self._review_state(), "gap_view": s.gap_view(), "undone": s.last_undo}
+        if path == "/api/suggestion":
+            with s.lock:
+                s.apply_suggestion(int(body["id"]), bool(body["accept"]))
+            return self._review_state()
+        if path == "/api/search":
+            query = (body.get("query") or "").strip()
+            return {"ok": True, "matches": search_transcript(s.words, query) if query else []}
+        if path == "/api/confirm":
+            with s.lock:
+                result = s.confirm()
+            return {"ok": True, **result}
+        if path == "/api/redetect":
+            # 새 모델로 다시 분석 - 사용자가 버튼으로 직접 트리거(계획과 실행 분리 원칙,
+            # 자동으로는 절대 안 돎). edit/ng.json 등을 백업 후 처음부터 다시 만들고
+            # Session을 새로 만든다 - Session.__init__의 _reconcile_ng()/_reconcile_blocks()가
+            # 사람 결정(by=user/pattern_suggestion/gold)을 word-index 겹침으로 재배치한다.
+            with s.lock:
+                backup_dir = redetect.redetect(s.folder, no_llm=bool(body.get("no_llm")))
+                Handler.session = Session(s.folder)
+            return {**self._review_state(), "backup": str(backup_dir) if backup_dir else None,
+                    "gap_view": self.session.gap_view(), "review_estimate": self.session._review_estimate()}
+        if path == "/api/insert/create":
+            return {"ok": True, "item": s.inserts.create(int(body["wi_start"]), int(body["wi_end"]))}
+        if path == "/api/insert/update":
+            return {"ok": True, "item": s.inserts.update(str(body["id"]), str(body["action"]), body)}
+        if path == "/api/insert/export":
+            return self._insert_export()
+        if path == "/api/insert/suggest/cancel":
+            s.inserts.cancel_suggest()
+            return {"ok": True}
+        if path == "/api/insert/suggest":  # 추가 제안 - 있는 인서트는 그대로, 빈 구간에만 더한다
+            if (s.inserts.data.get("suggest") or {}).get("state") == "running":
+                raise ValueError("이미 제안하는 중입니다")
+            threading.Thread(target=s.inserts.suggest_all, daemon=True).start()
+            return {"ok": True}
+        if path == "/api/insert/style":  # 이 영상의 글자 스타일 조정 → 그 스타일 인서트 전부 다시 그림
+            key = str(body.get("key", ""))
+            return {"ok": True, **s.inserts.set_style(key, None if body.get("reset") else body.get("values") or {})}
+        if path == "/api/insert/sfx_mix":  # 이 영상의 효과음 크기 (원본 말소리 대비 %)
+            return {"ok": True, **s.inserts.set_sfx_mix(None if body.get("reset") else body.get("pct", 100))}
+        if path == "/api/insert/fonts":
+            import fonts
+            fonts.ensure_all()
+            return {"ok": True, "fonts_missing": fonts.missing_labels(), "errors": fonts.last_errors()}
+        if path == "/api/insert/reveal":
+            subprocess.run(["open", "-R", str(s.folder / f"{s.name}.fcpxml")], check=False)
+            return {"ok": True}
+        if path == "/api/log":
+            action = body.pop("action", "ui")
+            s.log(action, **body)
+            return {"ok": True}
+        return None
+
+    def _insert_export(self):
+        s = self.session
+        edl_path = s.edit / "edl.json"
+        if is_insert_only(self.folder):  # 완성본 - 잘린 곳 없는 한 덩어리
+            write_json(edl_path, {"source_duration": s.duration, "boundary_pad_sec": 0,
+                                  "kept_segments": compute_kept_segments([], s.duration),
+                                  "cut_spans": [], "markers": []})
+        if not edl_path.exists():
+            raise ValueError("컷편집을 먼저 확정하세요")
+        try:
+            with s.lock:
+                out = s.export_fcpxml(edl_path)
+        except Exception as e:  # 내보내기 실패도 원인과 해결 방법을 같이 보여 준다
+            traceback.print_exc()  # 로그 공유로 받았을 때 원인 줄까지 보이게
+            from inserts import explain_error
+            info = explain_error(e, "FCP 내보내기")
+            if isinstance(e, subprocess.CalledProcessError):
+                info.update(title="FCPXML 파일을 만들지 못했어요",
+                            hint="다시 시도하세요. 반복되면 '자세히'의 내용(서버 로그 edit/server.log)을 알려 주세요")
+            return 400, {"ok": False, "error": info["title"], "error_info": info}
+        n = sum(1 for it in s.inserts.data["items"] if it["status"] == "approved")
+        return {"ok": True, "fcpxml": str(out), "approved": n}
 
 
 def _try_build_session(folder: Path) -> Session | None:
@@ -1543,18 +1409,6 @@ def _try_build_session(folder: Path) -> Session | None:
     except Exception as e:
         print(f"[server] {folder.name}: session not ready yet ({e})")
         return None
-
-
-def home_port() -> int:
-    """홈 서버(scripts/home_server.py)가 run.py/server.py를 띄울 때 자신의 포트를
-    VIDEO_CUT_HOME_PORT로 환경에 심어 자식 프로세스가 물려받는다(home_server.py의 serve()
-    참고) - 10-01: web/index.html의 "홈으로" 링크가 8764로 고정돼 있어 홈 서버를 다른
-    포트로 띄우면 깨지던 문제. CLI로 직접(`python scripts/server.py ...`) 돌려서 이 환경변수가
-    없으면 홈 서버의 기본 포트(8764)로 가정한다."""
-    try:
-        return int(os.environ.get("VIDEO_CUT_HOME_PORT", "8764"))
-    except ValueError:
-        return 8764
 
 
 def _pipeline_status(folder: Path) -> dict:
@@ -1593,7 +1447,7 @@ def _retry_pipeline(folder: Path, port: int) -> dict:
         proc = spawn_logged(
             [sys.executable, str(Path(__file__).resolve().parent / "run.py"), str(folder), "--port", str(port),
              "--no-open", "--skip-server"], folder / "edit" / "run.log",
-            cwd=str(Path(__file__).resolve().parent.parent), start_new_session=True, env={**os.environ, "PYTHONUNBUFFERED": "1"})
+            cwd=str(PROJECT_ROOT), start_new_session=True, env={**os.environ, "PYTHONUNBUFFERED": "1"})
         write_json(folder / "edit" / "pipeline_status.json",
                    {"stage": "다시 시작하는 중", "state": "running", "stages": [], "pid": proc.pid,
                     "stage_started_at": time.time()})
@@ -1720,15 +1574,7 @@ def serve(folder: Path, port: int = 8765, open_browser: bool = True) -> None:
     if Handler.session is None:
         print(f"[server] {folder.name}: still processing - serving progress view until transcript.json appears")
         threading.Thread(target=_session_watcher, args=(folder,), daemon=True).start()
-    httpd = ThreadingHTTPServer(("127.0.0.1", port), Handler)
-    url = f"http://127.0.0.1:{port}/"
-    print(f"review UI: {url}   (folder: {folder})")
-    if open_browser:
-        webbrowser.open(url)
-    try:
-        httpd.serve_forever()
-    except KeyboardInterrupt:
-        print("\nstopped")
+    run_server(Handler, port, open_browser, "review UI", f"   (folder: {folder})")
 
 
 def main() -> None:

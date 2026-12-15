@@ -19,7 +19,6 @@ from __future__ import annotations
 import argparse
 import atexit
 import json
-import mimetypes
 import os
 import re
 import shutil
@@ -29,12 +28,9 @@ import sys
 import threading
 import traceback
 import time
-import webbrowser
 import zlib
 from datetime import datetime
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
 
 # 맥 앱(mac-app/)이나 launchd로 띄우면 PATH가 /usr/bin:/bin 정도라 brew로 깐
 # ffmpeg·brew·claude를 못 찾아 설정이 미완료로 보인다. 자식 프로세스(처리·검토 서버)도 물려받게
@@ -44,13 +40,13 @@ os.environ["PATH"] = os.pathsep.join(
     _path + [d for d in ("/opt/homebrew/bin", "/usr/local/bin", os.path.expanduser("~/.local/bin")) if d not in _path])
 
 HERE = Path(__file__).resolve().parent
-PROJECT_ROOT = HERE.parent
-WEB_DIR = PROJECT_ROOT / "web"
 sys.path.insert(0, str(HERE))
 from common import (  # noqa: E402
-    api_keys_status, edit_dir, ensure_project_python, is_insert_only, load_env, mark_insert_only, pid_alive, spawn_logged, pipeline_log_tail, print_client_error, read_pipeline_status, sanitize_project_name, write_env_keys,
-    RESERVED_PROJECT_NAME_RE, RESERVED_PROJECT_NAME_SUFFIXES, REQUIRED_API_KEYS, OPTIONAL_API_KEYS, VIDEO_EDIT_DIR, SPLIT_DIR,
+    api_keys_status, edit_dir, ensure_project_python, is_insert_only, load_env, mark_insert_only, pid_alive, spawn_logged, pipeline_log_tail, print_client_error, read_json, read_pipeline_status, sanitize_project_name, write_env_keys,
+    PROJECT_ROOT, WEB_DIR, RESERVED_PROJECT_NAME_RE, RESERVED_PROJECT_NAME_SUFFIXES, REQUIRED_API_KEYS, OPTIONAL_API_KEYS, VIDEO_EDIT_DIR, SPLIT_DIR,
 )
+from http_util import BaseHandler, BadRequest, run_server  # noqa: E402
+from review_state import block_status, display_route, review_seconds  # noqa: E402
 
 import claude_cli  # noqa: E402
 import log_share  # noqa: E402
@@ -76,26 +72,6 @@ def is_project_folder(p: Path) -> bool:
     return (p / "raw.mp4").exists()
 
 
-def _read_json(path: Path, default):
-    if not path.exists():
-        return default
-    try:
-        return json.loads(path.read_text())
-    except (json.JSONDecodeError, OSError):
-        return default
-
-
-def _display_route(item: dict) -> str:
-    """scripts/server.py의 Session._display_route()와 같은 규칙이어야 한다(route/flag를
-    AUTO_SAFE/REVIEW/KEEP으로 바꾸는 09-29 max-delete 라우팅) - 저쪽이 바뀌면 여기도 같이
-    고친다. Session 전체를 만들진 않는다: ffprobe로 media를 프로브하는 등 '몇 건 남았나'
-    하나 보자고 하기엔 무거운 초기화가 많고, 처리 중/미디어가 아직 없는 영상도 있어서다."""
-    route = item.get("route")
-    if route == "KEEP":
-        return "KEEP"
-    return "REVIEW" if item.get("flag") == "restore" else "AUTO_SAFE"
-
-
 def _ng_pending(ng: list[dict], dec: dict) -> int:
     """scripts/server.py Session._review_estimate()의 ng 쪽과 같은 셈 - REVIEW로 분류됐지만
     아직 사람이 손대지 않은(skip도 아닌) 항목 수. decisions.json에 그 인덱스가 아직 없으면(=
@@ -106,7 +82,7 @@ def _ng_pending(ng: list[dict], dec: dict) -> int:
     n = 0
     ng_dec = dec.get("ng", {})
     for i, item in enumerate(ng):
-        if _display_route(item) != "REVIEW":
+        if display_route(item) != "REVIEW":
             continue
         d = ng_dec.get(str(i))
         if d is None:
@@ -122,36 +98,8 @@ def _ng_pending(ng: list[dict], dec: dict) -> int:
 
 
 def _block_pending(blocks: list[dict], dec: dict) -> int:
-    n = 0
     block_dec = dec.get("blocks", {})
-    for b in blocks:
-        bd = block_dec.get(str(b.get("id")))
-        if not bd:
-            n += 1
-            continue
-        if bd.get("skipped"):
-            continue
-        if not bd.get("decided"):
-            n += 1
-    return n
-
-
-def _review_started_at(log_path: Path) -> datetime | None:
-    """scripts/server.py Session.review_started_at()과 동일 - actions.log의 첫 'decision'
-    이벤트 시각. 결정이 하나도 없으면(정답지 대조로 바로 확정한 경우 등) None."""
-    if not log_path.exists():
-        return None
-    for line in log_path.read_text().splitlines():
-        try:
-            rec = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if rec.get("event") == "decision":
-            try:
-                return datetime.fromisoformat(rec["at"])
-            except ValueError:
-                return None
-    return None
+    return sum(1 for b in blocks if block_status(block_dec.get(str(b.get("id")))) == "pending")
 
 
 def project_status(folder: Path) -> dict:
@@ -161,7 +109,7 @@ def project_status(folder: Path) -> dict:
     ng_path = edit / "ng.json"
     info: dict = {"name": folder.name, "insert_only": is_insert_only(folder)}
     # 인서트 탭(10-09)이 컷 확정 영상과 인서트 전용 영상을 함께 보여 준다 - 개수는 둘 다 같은 파일에서
-    ins = _read_json(edit / "inserts.json", {"items": []}).get("items", [])
+    ins = read_json(edit / "inserts.json", {"items": []}).get("items", [])
     info["insert_total"] = len(ins)
     info["insert_approved"] = sum(1 for it in ins if it.get("status") == "approved")
 
@@ -204,7 +152,7 @@ def project_status(folder: Path) -> dict:
         # 사실조차 모른다. 두 신호로 판단한다: (1) pipeline_status.json이 명시적으로 에러를
         # 기록했거나, (2) run.py 프로세스 자체가 죽었는데 아직 ng.json이 없는 경우(비정상 종료,
         # 강제 종료 등 - pipeline_status.json이 에러를 못 남겼을 수도 있음).
-        pstatus = _read_json(edit / "pipeline_status.json", {})
+        pstatus = read_json(edit / "pipeline_status.json", {})
         active = _active.get(folder.name)
         proc_died = active is not None and active["proc"].poll() is not None
         if pstatus.get("state") == "error" or proc_died:
@@ -216,33 +164,21 @@ def project_status(folder: Path) -> dict:
         info["resumable"] = _resumable(folder)
         return info
 
-    ng = _read_json(ng_path, [])
-    dec = _read_json(edit / "decisions.json", {})
+    ng = read_json(ng_path, [])
+    dec = read_json(edit / "decisions.json", {})
     confirmed_at = dec.get("confirmed_at")
     info["preview_ready"] = (folder / "preview.mp4").exists()
 
     if confirmed_at:
         info["status"] = "confirmed"
         info["confirmed_at"] = confirmed_at
-        by_counts: dict[str, int] = {}
-        for v in dec.get("ng", {}).values():
-            by_counts[v.get("by", "auto")] = by_counts.get(v.get("by", "auto"), 0) + 1
-        started = _review_started_at(edit / "actions.log")
-        review_sec = None
-        # by='gold'(정답지 대조 확정)가 섞여 있으면 actions.log의 첫 decision이 이번 검토의
-        # 진짜 시작이 아닐 수 있다 - server.py의 receipt()와 같은 이유로 그럴 땐 null.
-        if started and not by_counts.get("gold"):
-            try:
-                review_sec = round((datetime.fromisoformat(confirmed_at) - started).total_seconds())
-            except ValueError:
-                review_sec = None
-        info["review_sec"] = review_sec
+        info["review_sec"] = review_seconds(dec, edit / "actions.log")
         return info
 
-    blocks = _read_json(edit / "speaker_blocks.json", {"blocks": []}).get("blocks", [])
+    blocks = read_json(edit / "speaker_blocks.json", {"blocks": []}).get("blocks", [])
     info["status"] = "reviewing"
     info["pending"] = _ng_pending(ng, dec) + _block_pending(blocks, dec)
-    info["total"] = sum(1 for it in ng if _display_route(it) == "REVIEW") + len(blocks)
+    info["total"] = sum(1 for it in ng if display_route(it) == "REVIEW") + len(blocks)
     return info
 
 
@@ -368,25 +304,32 @@ def open_review(name: str) -> dict:
             if (active is None and not (folder / "edit" / "ng.json").exists()
                     and not (folder / "edit" / "pipeline_status.json").exists()):
                 raise ValueError("아직 처리 중입니다 - 처리가 끝난 뒤에 검토할 수 있어요")
-            port = _alloc_port(_preferred_port(name))
-            log_path = folder / "edit" / "server.log"
-            log_offset = _log_size(log_path)
-            proc = spawn_logged(
-                [sys.executable, str(HERE / "server.py"), str(folder), "--port", str(port), "--no-open"],
-                log_path, cwd=str(PROJECT_ROOT))
-            _active[name] = {"port": port, "proc": proc, "log_path": log_path, "log_offset": log_offset}
-        active = _active[name]
+            active = _spawn_screen(name, "server.py", folder, folder / "edit" / "server.log")
+    return _wait_screen(active, "검토 서버")
 
+
+def _spawn_screen(key: str, script: str, folder: Path, log_path: Path) -> dict:
+    """화면 서버(server.py·split_server.py)를 띄우고 _active[key]에 등록한다. _active_lock 안에서 부른다 -
+    포트 고르기부터 등록까지가 한 덩어리여야 동시에 들어온 요청이 같은 포트를 고르지 않는다."""
+    port = _alloc_port(_preferred_port(key))
+    log_offset = _log_size(log_path)
+    proc = spawn_logged([sys.executable, str(HERE / script), str(folder), "--port", str(port), "--no-open"],
+                        log_path, cwd=str(PROJECT_ROOT))
+    _active[key] = {"port": port, "proc": proc, "log_path": log_path, "log_offset": log_offset}
+    return _active[key]
+
+
+def _wait_screen(active: dict, label: str) -> dict:
+    """띄운(또는 이미 떠 있던) 화면 서버가 포트를 열 때까지 기다린다. 락 밖에서 - 동시에 들어온 요청들이
+    같은 서버를 같이 기다린다."""
     deadline = time.time() + 12
     while time.time() < deadline:
         if active["proc"].poll() is not None:
-            raise LaunchError("검토 서버가 바로 종료됐습니다",
-                              _log_since(active.get("log_path", folder / "edit" / "server.log"),
-                                         active.get("log_offset", 0)))
+            raise LaunchError(f"{label}가 바로 종료됐습니다", _log_since(active["log_path"], active["log_offset"]))
         if _port_listening(active["port"]):
             return {"url": f"http://127.0.0.1:{active['port']}/"}
         time.sleep(0.2)
-    raise RuntimeError("검토 서버가 제시간에 뜨지 않았습니다")
+    raise RuntimeError(f"{label}가 제시간에 뜨지 않았습니다")
 
 
 # --------------------------------------------------------------------------- 영상 생성 (업로드)
@@ -449,18 +392,18 @@ def _spawn_pipeline(name: str, folder: Path) -> tuple[int, subprocess.Popen, Pat
     """run.py를 백그라운드로 띄우고 _active에 등록한다 - 새 영상 생성과 멈춘 처리 이어하기
     (resume_processing)가 같이 쓴다."""
     edit_dir(folder)  # run.py가 edit/run.log를 열 수 있도록 미리 만들어 둠
-    port = _alloc_port(_preferred_port(name))
     log_path = folder / "edit" / "run.log"
     log_offset = _log_size(log_path)
-    proc = spawn_logged(
-        [sys.executable, str(HERE / "run.py"), str(folder), "--port", str(port), "--no-open"],
-        log_path, cwd=str(PROJECT_ROOT),
-        start_new_session=True,
-        # 버퍼링되면 run.py의 "== 단계" 줄이 하위 프로세스 출력보다 늦게 찍혀 run.log 순서가
-        # 뒤섞인다 - 실패 로그(common.pipeline_log_tail)가 이 순서에 기댄다.
-        env={**os.environ, "PYTHONUNBUFFERED": "1"},
-    )
-    with _active_lock:
+    with _active_lock:  # 포트 고르기부터 등록까지 한 덩어리 - _spawn_screen() 참고
+        port = _alloc_port(_preferred_port(name))
+        proc = spawn_logged(
+            [sys.executable, str(HERE / "run.py"), str(folder), "--port", str(port), "--no-open"],
+            log_path, cwd=str(PROJECT_ROOT),
+            start_new_session=True,
+            # 버퍼링되면 run.py의 "== 단계" 줄이 하위 프로세스 출력보다 늦게 찍혀 run.log 순서가
+            # 뒤섞인다 - 실패 로그(common.pipeline_log_tail)가 이 순서에 기댄다.
+            env={**os.environ, "PYTHONUNBUFFERED": "1"},
+        )
         _active[name] = {"port": port, "proc": proc, "log_path": log_path, "log_offset": log_offset}
     return port, proc, log_path
 
@@ -567,8 +510,8 @@ def split_status(folder: Path) -> dict:
     key = _split_key(folder.name)
     info["managed"] = _is_managed(key)
 
-    st = _read_json(work / "split_status.json", {})
-    seg = _read_json(work / "segments.json", None)
+    st = read_json(work / "split_status.json", {})
+    seg = read_json(work / "segments.json", None)
     state = st.get("state")
     running_elsewhere = state == "running" and pid_alive(st.get("pid"))
     if state == "error":
@@ -583,15 +526,15 @@ def split_status(folder: Path) -> dict:
                     resumable=not info["managed"] and not running_elsewhere)
         return info
 
-    dec = _read_json(work / "split_decisions.json", None)
-    sents = _read_json(work / "sentences.json", {})
+    dec = read_json(work / "split_decisions.json", None)
+    sents = read_json(work / "sentences.json", {})
     segs = seg.get("segments", [])
     info.update(status="ready", edited=dec is not None,
                 count=len(dec["ends"]) if dec else len(segs),
                 duration=sents.get("duration"), source=sents.get("source"),
                 warnings=sum(1 for s in segs for it in s.get("check", {}).get("issues", [])
                              if it.get("kind") == "boundary"))
-    ex = _read_json(work / "export.json", None)
+    ex = read_json(work / "export.json", None)
     if ex:
         # 내보낸 뒤 다시 편집했으면 "내보냄"이 아니라 다시 검토 중으로 본다
         info["exported_at"] = ex.get("at")
@@ -686,21 +629,21 @@ def _spawn_split(name: str, folder: Path) -> None:
     work = folder / "work"
     work.mkdir(exist_ok=True)
     log_path = work / "run.log"
+    log_offset = _log_size(log_path)  # 이번 실행이 쓰기 전 - 다른 띄우기와 같게
     proc = spawn_logged(
         [sys.executable, str(HERE / "split_run.py"), str(folder)],
         log_path, cwd=str(PROJECT_ROOT),
         start_new_session=True, env={**os.environ, "PYTHONUNBUFFERED": "1"},
     )
     with _active_lock:
-        _active[_split_key(name)] = {"port": None, "proc": proc,
-                                     "log_path": log_path, "log_offset": _log_size(log_path)}
+        _active[_split_key(name)] = {"port": None, "proc": proc, "log_path": log_path, "log_offset": log_offset}
 
 
 def resume_split(name: str) -> dict:
     folder = splits_root() / name
     if not is_split_folder(folder):
         raise ValueError(f"알 수 없는 분할 작업: {name}")
-    st = _read_json(folder / "work" / "split_status.json", {})
+    st = read_json(folder / "work" / "split_status.json", {})
     with _active_lock:
         active = _active.get(_split_key(name))
     if active and active["proc"].poll() is None:
@@ -724,22 +667,8 @@ def open_split(name: str) -> dict:
         active = _active.get(key)
         # 처리용 split_run.py 항목(port None)이 끝나 있으면 화면 서버로 교체
         if active is None or active["proc"].poll() is not None or active["port"] is None:
-            port = _alloc_port(_preferred_port(key))
-            log_path = folder / "work" / "server.log"
-            log_offset = _log_size(log_path)
-            proc = spawn_logged(
-                [sys.executable, str(HERE / "split_server.py"), str(folder), "--port", str(port), "--no-open"],
-                log_path, cwd=str(PROJECT_ROOT))
-            _active[key] = {"port": port, "proc": proc, "log_path": log_path, "log_offset": log_offset}
-        active = _active[key]
-    deadline = time.time() + 12
-    while time.time() < deadline:
-        if active["proc"].poll() is not None:
-            raise LaunchError("분할 화면 서버가 바로 종료됐습니다", _log_since(active["log_path"], active["log_offset"]))
-        if _port_listening(active["port"]):
-            return {"url": f"http://127.0.0.1:{active['port']}/"}
-        time.sleep(0.2)
-    raise RuntimeError("분할 화면 서버가 제시간에 뜨지 않았습니다")
+            active = _spawn_screen(key, "split_server.py", folder, folder / "work" / "server.log")
+    return _wait_screen(active, "분할 화면 서버")
 
 
 def split_log_tail(name: str, max_lines: int = 60) -> str | None:
@@ -877,14 +806,19 @@ def update_status() -> dict:
             "restart_needed": git_head() != STARTED_HEAD}
 
 
+def _busy_jobs() -> list[str]:
+    """지금 처리 중(run.py·split_run.py)인 작업 이름 - 끊기면 그 영상 처리를 처음부터 다시 해야 한다."""
+    with _active_lock:
+        return [n for n, a in _active.items()
+                if a["proc"].poll() is None and Path(a["proc"].args[1]).name in ("run.py", "split_run.py")]
+
+
 def restart_self() -> None:
     """화면의 "다시 켜기" - 터미널 Ctrl+C를 모르는 사용자(Claude Code가 띄워 준 경우 등)도 새 코드로
     바꿀 수 있게 같은 PID에서 새 코드로 다시 실행한다(uv·Claude Code가 보는 프로세스가 그대로 남는다).
     처리 중(run.py·split_run.py)이면 거절 - 끊기면 그 영상 처리를 처음부터 다시 해야 한다. 검토 서버는
     끈다: 남겨 두면 옛 코드로 돌고, 새 홈 서버는 그걸 몰라 같은 영상에 서버를 하나 더 띄운다."""
-    with _active_lock:
-        busy = [n for n, a in _active.items()
-                if a["proc"].poll() is None and Path(a["proc"].args[1]).name in ("run.py", "split_run.py")]
+    busy = _busy_jobs()
     if busy:
         raise ValueError(f"처리 중인 작업이 끝난 뒤 다시 켜주세요: {', '.join(busy)}")
 
@@ -900,9 +834,7 @@ def restart_self() -> None:
 
 def shutdown_self() -> None:
     """맥 앱을 끌 때(mac-app/) - 홈 서버와 그 밑의 분할 화면 서버를 함께 끈다. 처리 중이면 거절한다(재시작과 같은 기준)."""
-    with _active_lock:
-        busy = [n for n, a in _active.items()
-                if a["proc"].poll() is None and Path(a["proc"].args[1]).name in ("run.py", "split_run.py")]
+    busy = _busy_jobs()
     if busy:
         raise ValueError(f"처리 중인 작업이 끝난 뒤 꺼주세요: {', '.join(busy)}")
 
@@ -953,237 +885,184 @@ def _cleanup_children() -> None:
 
 # --------------------------------------------------------------------------------- HTTP
 
-class Handler(BaseHTTPRequestHandler):
-    def log_message(self, format, *args):  # noqa: A002 - stdlib signature
-        pass  # 백그라운드 스캔 화면이라 기본 접속 로그로 터미널을 채우지 않는다
+class Handler(BaseHandler):
+    QUIET = None  # 백그라운드 스캔 화면이라 기본 접속 로그로 터미널을 채우지 않는다
 
     def do_GET(self):
         path = self.path.split("?")[0]
         if path in ("/", "/home.html"):
-            return self._file(WEB_DIR / "home.html", "text/html; charset=utf-8")
+            return self.send_html(WEB_DIR / "home.html")
         if path == "/api/projects":
-            return self._json({"projects": scan_projects()})
+            return self.send_json({"projects": scan_projects()})
         if path == "/api/log":
             # 10-06: 오류 카드 클릭 = 홈 화면에서 바로 로그+다시 시도 창. 예전엔 진행 화면용 검토
             # 서버를 새로 띄우고 최대 12초 기다렸다 - 그동안 아무 변화가 없고, 그 서버가 못 뜨면
             # 사용자는 "눌러도 아무것도 안 나온다"만 겪었다(다른 컴퓨터에서 실제 보고).
-            name = (parse_qs(urlsplit(self.path).query).get("name") or [""])[0]
+            name = self.query("name")
             folder = videos_root() / name
             if not name or not is_project_folder(folder):
-                return self._json({"ok": False, "error": f"알 수 없는 영상: {name}"}, 404)
-            return self._json({"ok": True, "log_tail": pipeline_log_tail(folder)})
+                return self.send_json({"ok": False, "error": f"알 수 없는 영상: {name}"}, 404)
+            return self.send_json({"ok": True, "log_tail": pipeline_log_tail(folder)})
         if path == "/api/logs/share":
-            only = (parse_qs(urlsplit(self.path).query).get("only") or [None])[0]
             try:
                 root, sroot = videos_root(), splits_root()
                 videos = sorted(p for p in root.iterdir() if is_project_folder(p)) if root.is_dir() else []
                 splits = sorted(p for p in sroot.iterdir() if is_split_folder(p)) if sroot.is_dir() else []
                 versions = read_changelog(1)
                 text = log_share.build(videos, splits, versions[0]["version"] if versions else "?",
-                                       git_current()["sha"], only)
+                                       git_current()["sha"], self.query("only") or None)
             except Exception as e:  # 예전엔 응답 없이 끊겨 화면엔 "불러오지 못했습니다"만 떴다
                 traceback.print_exc()
-                return self._json({"error": f"{type(e).__name__}: {e}"}, 500)
-            return self._json({"text": text, "videos": [p.name for p in videos], "splits": [p.name for p in splits]})
+                return self.send_json({"error": f"{type(e).__name__}: {e}"}, 500)
+            return self.send_json({"text": text, "videos": [p.name for p in videos], "splits": [p.name for p in splits]})
         if path == "/api/setup":
-            return self._json({"keys": api_keys_status(), **ffmpeg_status(), **claude_cli.status()})
+            return self.send_json({"keys": api_keys_status(), **ffmpeg_status(), **claude_cli.status()})
         if path == "/api/assets":  # 공통 자산 - 모든 영상이 같이 쓰는 파일 (docs/백로그/공통-자산.md)
-            return self._json({"kinds": assets_view()})
+            return self.send_json({"kinds": assets_view()})
         if path == "/api/assets/file":
-            q = parse_qs(urlsplit(self.path).query)
+            kind, sid = self.query("kind"), self.query("id")
             try:
-                kind, sid = (q.get("kind") or [""])[0], (q.get("id") or [""])[0]
                 f = assets_lib.font_path(sid) if kind == "font" else assets_lib.path(kind, sid)  # 글꼴은 기본 글꼴도 미리보기
             except (ValueError, KeyError):
                 f = None
             if not f:
                 return self.send_error(404)
-            ctype = {".otf": "font/otf", ".ttf": "font/ttf", ".woff": "font/woff"}.get(f.suffix.lower())
-            return self._file(f, ctype or mimetypes.guess_type(str(f))[0] or "application/octet-stream")
+            return self.send_file(f, {".otf": "font/otf", ".ttf": "font/ttf", ".woff": "font/woff"}.get(f.suffix.lower()))
         if path == "/api/setup/claude/login":
-            return self._json(claude_cli.login_state())
+            return self.send_json(claude_cli.login_state())
         if path == "/api/setup/ffmpeg/status":
             with _ffmpeg_install_lock:
-                return self._json(dict(_ffmpeg_install_state))
+                return self.send_json(dict(_ffmpeg_install_state))
         if path == "/api/update/status":
             try:
-                return self._json(update_status())
+                return self.send_json(update_status())
             except Exception as e:
                 traceback.print_exc()  # 로그 공유로 받았을 때 원인 줄까지 보이게
-                return self._json({"error": str(e)}, 500)
+                return self.send_json({"error": str(e)}, 500)
         if path == "/api/update/changelog":
-            q = parse_qs(urlsplit(self.path).query)
-            limit = int((q.get("limit") or ["20"])[0])
-            return self._json({"versions": read_changelog(limit)})
+            try:
+                limit = int(self.query("limit", "20"))
+            except ValueError:
+                limit = 20
+            return self.send_json({"versions": read_changelog(limit)})
         if path == "/api/splits":
-            return self._json({"splits": scan_splits(), "root": str(splits_root())})
+            return self.send_json({"splits": scan_splits(), "root": str(splits_root())})
         if path == "/api/splits/log":
-            name = (parse_qs(urlsplit(self.path).query).get("name") or [""])[0]
+            name = self.query("name")
             if not name or not is_split_folder(splits_root() / name):
-                return self._json({"ok": False, "error": f"알 수 없는 분할 작업: {name}"}, 404)
-            return self._json({"ok": True, "log_tail": split_log_tail(name)})
+                return self.send_json({"ok": False, "error": f"알 수 없는 분할 작업: {name}"}, 404)
+            return self.send_json({"ok": True, "log_tail": split_log_tail(name)})
         if path == "/favicon.ico":
-            self.send_response(204)
-            self.end_headers()
-            return
+            return self.send_no_content()
         if path.startswith("/static/"):
-            f = WEB_DIR / path[len("/static/"):]
-            if f.is_file():
-                return self._file(f, mimetypes.guess_type(str(f))[0] or "application/octet-stream")
+            return self.send_static(WEB_DIR, path[len("/static/"):])
         self.send_error(404)
 
     def do_POST(self):
         load_env()  # 여기서 띄우는 run.py·server.py가 지금 .env 상태를 물려받게 (지워진 키 포함)
-        path = self.path.split("?")[0]
+        try:
+            self._post(self.path.split("?")[0])
+        except BadRequest as e:
+            self.send_json({"ok": False, "error": str(e)}, 400)
+
+    def _reply(self, fn, *, status: int = 400, catch_all: bool = False):
+        """fn()의 결과(dict 또는 None)를 {"ok": True, ...}로 보낸다. ValueError는 화면에 보일 거절이라
+        status(입력 오류 400, 다른 작업과 겹친 상태 충돌 409)로. catch_all이면 다른 예외도 같은 모양으로
+        화면에 보이고 traceback은 서버 로그에 남긴다 - 조용한 500 대신."""
+        try:
+            res = fn()
+        except Exception as e:
+            if not (catch_all or isinstance(e, ValueError)):
+                raise
+            if catch_all:
+                traceback.print_exc()  # 로그 공유로 받았을 때 원인 줄까지 보이게
+            return self.send_json({"ok": False, "error": str(e), "detail": getattr(e, "detail", None)}, status)
+        return self.send_json({"ok": True, **(res or {})})
+
+    def _post(self, path: str):
         if path == "/api/videos/create":
             return self._handle_create_project()
         if path in ("/api/splits/srt", "/api/splits/create"):
             return self._handle_split_upload(path)
         if path == "/api/assets/upload":  # 여러 개면 화면이 하나씩 보낸다
-            q = parse_qs(urlsplit(self.path).query)
-            try:
-                item = assets_lib.add((q.get("kind") or [""])[0], (q.get("name") or [""])[0],
-                                      self.rfile.read(int(self.headers.get("Content-Length", 0))))
-                return self._json({"ok": True, "item": item})
-            except Exception as e:
-                return self._json({"ok": False, "error": str(e)}, 400)
+            return self._reply(lambda: {"item": assets_lib.add(self.query("kind"), self.query("name"), self.read_body())},
+                               catch_all=True)
 
-        length = int(self.headers.get("Content-Length", 0))
-        body = json.loads(self.rfile.read(length) or b"{}")
+        body = self.json_body()
+        name = str(body.get("name", ""))
+        account = str(body.get("account") or "")
         if path == "/api/client_error":
             print_client_error(body)
-            return self._json({"ok": True})
-        if path in ("/api/assets/delete", "/api/assets/rename"):
-            try:
-                kind, sid = str(body.get("kind", "")), str(body.get("id", ""))
-                if path.endswith("delete"):
-                    assets_lib.delete(kind, sid)
-                else:
-                    assets_lib.rename(kind, sid, str(body.get("name", "")))
-                return self._json({"ok": True})
-            except ValueError as e:
-                return self._json({"ok": False, "error": str(e)}, 400)
+            return self.send_json({"ok": True})
+        if path == "/api/assets/delete":
+            return self._reply(lambda: assets_lib.delete(str(body.get("kind", "")), str(body.get("id", ""))))
+        if path == "/api/assets/rename":
+            return self._reply(lambda: assets_lib.rename(str(body.get("kind", "")), str(body.get("id", "")),
+                                                         str(body.get("name", ""))))
         if path == "/api/open":
-            try:
-                result = open_review(str(body.get("name", "")))
-                return self._json({"ok": True, **result})
-            except Exception as e:  # surface to the UI instead of a silent 500
-                traceback.print_exc()  # 로그 공유로 받았을 때 원인 줄까지 보이게
-                return self._json({"ok": False, "error": str(e), "detail": getattr(e, "detail", None)}, 400)
+            return self._reply(lambda: open_review(name), catch_all=True)
         if path == "/api/process":
-            try:
-                result = resume_processing(str(body.get("name", "")))
-                return self._json({"ok": True, **result})
-            except Exception as e:
-                traceback.print_exc()  # 로그 공유로 받았을 때 원인 줄까지 보이게
-                return self._json({"ok": False, "error": str(e), "detail": getattr(e, "detail", None)}, 400)
-        if path in ("/api/splits/open", "/api/splits/process"):
-            try:
-                fn = open_split if path.endswith("open") else resume_split
-                return self._json({"ok": True, **fn(str(body.get("name", "")))})
-            except Exception as e:
-                traceback.print_exc()  # 로그 공유로 받았을 때 원인 줄까지 보이게
-                return self._json({"ok": False, "error": str(e), "detail": getattr(e, "detail", None)}, 400)
+            return self._reply(lambda: resume_processing(name), catch_all=True)
+        if path == "/api/splits/open":
+            return self._reply(lambda: open_split(name), catch_all=True)
+        if path == "/api/splits/process":
+            return self._reply(lambda: resume_split(name), catch_all=True)
         if path == "/api/setup/keys":
             valid_keys = {key for key, _, _ in REQUIRED_API_KEYS + OPTIONAL_API_KEYS}
-            pairs = {k: v for k, v in body.items()
+            pairs = {k: v.strip() for k, v in body.items()
                      if k in valid_keys and isinstance(v, str) and v.strip() and "\n" not in v}
             if not pairs:
-                return self._json({"ok": False, "error": "등록할 키가 없습니다"}, 400)
-            try:
-                write_env_keys({k: v.strip() for k, v in pairs.items()})
-            except ValueError as e:
-                return self._json({"ok": False, "error": str(e)}, 400)
-            return self._json({"ok": True, "keys": api_keys_status(), **ffmpeg_status(), **claude_cli.status()})
-        if path in ("/api/setup/claude/login", "/api/setup/claude/code"):
-            try:
-                st = (claude_cli.login_start(str(body.get("account") or "1")) if path.endswith("login")
-                      else claude_cli.login_code(str(body.get("code", ""))))
-                return self._json({"ok": True, **st})
-            except ValueError as e:
-                return self._json({"ok": False, "error": str(e)}, 400)
-        if path in ("/api/setup/claude/active", "/api/setup/claude/logout"):
-            try:
-                account = str(body.get("account") or "")
-                claude_cli.set_active(account) if path.endswith("active") else claude_cli.logout(account)
-                return self._json({"ok": True, **claude_cli.status()})
-            except ValueError as e:
-                return self._json({"ok": False, "error": str(e)}, 400)
+                return self.send_json({"ok": False, "error": "등록할 키가 없습니다"}, 400)
+            return self._reply(lambda: (write_env_keys(pairs),
+                                        {"keys": api_keys_status(), **ffmpeg_status(), **claude_cli.status()})[1])
+        if path == "/api/setup/claude/login":
+            return self._reply(lambda: claude_cli.login_start(account or "1"))
+        if path == "/api/setup/claude/code":
+            return self._reply(lambda: claude_cli.login_code(str(body.get("code", ""))))
+        if path == "/api/setup/claude/active":
+            return self._reply(lambda: (claude_cli.set_active(account), claude_cli.status())[1])
+        if path == "/api/setup/claude/logout":
+            return self._reply(lambda: (claude_cli.logout(account), claude_cli.status())[1])
         if path == "/api/setup/claude/cancel":
             claude_cli.login_cancel()
-            return self._json({"ok": True})
+            return self.send_json({"ok": True})
         if path == "/api/setup/ffmpeg/install":
-            try:
-                return self._json({"ok": True, **start_ffmpeg_install()})
-            except ValueError as e:
-                return self._json({"ok": False, "error": str(e)}, 400)
+            return self._reply(start_ffmpeg_install)
         if path == "/api/shutdown":
-            try:
-                shutdown_self()
-                return self._json({"ok": True})
-            except ValueError as e:
-                return self._json({"ok": False, "error": str(e)}, 409)
+            return self._reply(shutdown_self, status=409)
         if path == "/api/restart":
-            try:
-                restart_self()
-                return self._json({"ok": True})
-            except ValueError as e:
-                return self._json({"ok": False, "error": str(e)}, 409)
+            return self._reply(restart_self, status=409)
         if path == "/api/update/pull":
-            try:
-                return self._json({"ok": True, **git_pull()})
-            except ValueError as e:
-                return self._json({"ok": False, "error": str(e)}, 409)
+            return self._reply(git_pull, status=409)
         self.send_error(404)
 
     def _handle_create_project(self):
-        q = parse_qs(urlsplit(self.path).query)
-        title = (q.get("title") or [""])[0]
-        mode = "insert" if (q.get("mode") or [""])[0] == "insert" else "cut"
-        length = int(self.headers.get("Content-Length", 0))
+        title = self.query("title")
+        mode = "insert" if self.query("mode") == "insert" else "cut"
         try:
-            result = create_project(title, length, self.rfile, mode)
-            return self._json({"ok": True, **result})
+            result = create_project(title, self.content_length(), self.rfile, mode)
+            return self.send_json({"ok": True, **result})
         except ValueError as e:
-            return self._json({"ok": False, "error": str(e)}, 400)
+            return self.send_json({"ok": False, "error": str(e)}, 400)
         except Exception as e:
             traceback.print_exc()  # 로그 공유로 받았을 때 원인 줄까지 보이게
-            return self._json({"ok": False, "error": str(e)}, 500)
+            return self.send_json({"ok": False, "error": str(e)}, 500)
 
     def _handle_split_upload(self, path: str):
-        q = parse_qs(urlsplit(self.path).query)
-        title = (q.get("title") or [""])[0]
-        length = int(self.headers.get("Content-Length", 0))
+        title = self.query("title")
         try:
+            length = self.content_length()
             if path.endswith("srt"):
                 result = upload_split_srt(title, length, self.rfile)
             else:
-                result = create_split(title, length, self.rfile, (q.get("srt") or ["0"])[0] == "1",
-                                      float((q.get("min") or ["3"])[0]), float((q.get("max") or ["10"])[0]))
-            return self._json({"ok": True, **result})
+                result = create_split(title, length, self.rfile, self.query("srt", "0") == "1",
+                                      float(self.query("min", "3")), float(self.query("max", "10")))
+            return self.send_json({"ok": True, **result})
         except ValueError as e:
-            return self._json({"ok": False, "error": str(e)}, 400)
+            return self.send_json({"ok": False, "error": str(e)}, 400)
         except Exception as e:
             traceback.print_exc()  # 로그 공유로 받았을 때 원인 줄까지 보이게
-            return self._json({"ok": False, "error": str(e)}, 500)
-
-    def _json(self, data, status: int = 200):
-        payload = json.dumps(data, ensure_ascii=False).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(payload)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(payload)
-
-    def _file(self, path: Path, ctype: str):
-        data = path.read_bytes()
-        self.send_response(200)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(data)
+            return self.send_json({"ok": False, "error": str(e)}, 500)
 
 
 # ------------------------------------------------------------------------------ 공통 자산
@@ -1256,16 +1135,8 @@ def serve(port: int, open_browser: bool) -> None:
     # open_review()가 subprocess.Popen(env=...없이)으로 띄우는 run.py/server.py가 그대로
     # 상속받고, server.py가 그 값을 /api/status·/api/session에 실어 index.html이 읽는다.
     os.environ["VIDEO_CUT_HOME_PORT"] = str(port)
-    httpd = ThreadingHTTPServer(("127.0.0.1", port), Handler)
-    url = f"http://127.0.0.1:{port}/"
-    print(f"project home: {url}   (videos: {videos_root()})")
     threading.Thread(target=_update_refresh_loop, daemon=True).start()
-    if open_browser:
-        webbrowser.open(url)
-    try:
-        httpd.serve_forever()
-    except KeyboardInterrupt:
-        print("\nstopped")
+    run_server(Handler, port, open_browser, "project home", f"   (videos: {videos_root()})")
 
 
 def main() -> None:

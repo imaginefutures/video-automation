@@ -269,15 +269,14 @@ def main() -> None:
     ap.add_argument("n", type=int)
     args = ap.parse_args()
     from split_run import resolve_folder
-    from split_export import load_decisions
+    from propose_segments import episode_range, episode_text, load_decisions
     from split_sentences import load_sentences
     folder = resolve_folder(args.folder)
     dec = load_decisions(edit_dir(folder))
     sents = load_sentences(folder)["sentences"]
     k = args.n - 1
-    start = dec["ends"][k - 1] + 1 if k else 0
-    end = dec["ends"][k]
-    text = " ".join(dec.get("text_edits", {}).get(str(i), sents[i]["text"]) for i in range(start, end + 1))
+    start, end = episode_range(dec["ends"], k)
+    text = episode_text(sents, start, end, dec.get("text_edits", {}))
     entry = generate(folder, start, end, dec["titles"][k] or f"{args.n}편", text)
     print(json.dumps(entry, ensure_ascii=False, indent=2))
 

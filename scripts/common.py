@@ -10,6 +10,39 @@ from datetime import datetime
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+WEB_DIR = PROJECT_ROOT / "web"
+DEFAULT_HOME_PORT = 8764
+
+
+def home_port() -> int:
+    """홈 서버(home_server.py)가 자식(run.py·server.py·split_server.py)을 띄울 때 자기 포트를
+    VIDEO_CUT_HOME_PORT로 물려준다 - 화면의 "홈으로" 링크가 이 값을 쓴다. 따로 실행해 값이 없거나
+    숫자가 아니면 홈 서버 기본 포트."""
+    try:
+        return int(os.environ.get("VIDEO_CUT_HOME_PORT") or DEFAULT_HOME_PORT)
+    except ValueError:
+        return DEFAULT_HOME_PORT
+
+
+def user_id() -> str:
+    """사용자별 기록(~/.video-cut/의 사례·학습 로그) 파일 이름."""
+    return os.environ.get("VIDEO_CUT_USER") or getpass.getuser()
+
+
+def user_data_dir(sub: str = "") -> Path:
+    """영상을 넘어서는 사용자 기록 폴더 ~/.video-cut/<sub> (없으면 만든다)."""
+    d = Path.home() / ".video-cut" / sub
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def read_json(path: Path, default):
+    """읽기 전용 화면용 - 파일이 없거나 깨졌으면 default. 결정을 바꾸는 쪽(검토 Session)은 쓰지 않는다:
+    깨진 ng.json을 빈 목록으로 읽으면 잘린 곳이 경고 없이 사라진다."""
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return default
 
 # 2026-09-30: 스킬을 설치한 다른 사용자를 위한 온보딩 - 키가 없으면 여기서 물어봐서 .env에
 # 저장한다. (키, 설명, 발급 페이지) 튜플 목록. Claude는 키 대신 Claude Code 로그인으로 돈다(claude_cli.py).
