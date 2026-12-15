@@ -31,22 +31,15 @@ from pathlib import Path
 from pydantic import BaseModel
 
 import claude_cli
-from common import load_env, video_dir, edit_dir, words_only, load_transcript
+from common import load_env, video_dir, edit_dir, words_only, load_transcript, user_data_dir, user_id
 import fewshot
 
-MODEL = "claude-sonnet-5"          # pattern_suggest.py와 같은 티어 - "일반화되는가" 판단은 NG 분류급
+MODEL = claude_cli.SONNET          # pattern_suggest.py와 같은 티어 - "일반화되는가" 판단은 NG 분류급
 MIN_EVIDENCE = 3                   # server.py의 PREFS_MIN_SAMPLES와 동일 기준, 하드 플로어
 
 
-def user_id() -> str:
-    import os, getpass
-    return os.environ.get("VIDEO_CUT_USER") or getpass.getuser()
-
-
 def log_path() -> Path:
-    d = Path.home() / ".video-cut" / "learning-log"
-    d.mkdir(parents=True, exist_ok=True)
-    return d / f"{user_id()}.md"
+    return user_data_dir("learning-log") / f"{user_id()}.md"
 
 
 # --------------------------------------------------------------------------------- 수집
@@ -130,10 +123,8 @@ def build_prompt(evidence: list[dict]) -> str:
 
 
 def learn(evidence: list[dict]) -> SessionLearning:
-    resp = claude_cli.parse(model=MODEL, max_tokens=3000, system=SYSTEM,
-                                 messages=[{"role": "user", "content": build_prompt(evidence)}],
-                                 output_format=SessionLearning, effort="low")
-    return resp.parsed_output
+    return claude_cli.ask(None, "learn_from_session", model=MODEL, max_tokens=3000, system=SYSTEM,
+                          content=build_prompt(evidence), schema=SessionLearning)
 
 
 # --------------------------------------------------------------------------------- 저장

@@ -19,6 +19,7 @@
     다른 계정으로 같은 요청을 다시 보낸다. 한도에 걸린 계정은 LIMIT_WAIT 동안 건너뛴다.
 """
 from __future__ import annotations
+import base64
 import json
 import os
 import re
@@ -30,6 +31,14 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+from common import log_llm_usage
+
+# 모델 이름. 어느 단계가 어느 모델을 쓰는지(PD_MODEL 등 역할 이름)는 각 단계가 정하고 값만 여기서 가져간다.
+OPUS = "claude-opus-5-5"
+SONNET = "claude-sonnet-5"
+HAIKU = "claude-haiku-4-5-20251001"
+FABLE = "claude-fable-5-1"
 
 CLAUDE_BIN = shutil.which("claude") or os.path.expanduser("~/.local/bin/claude")
 
@@ -234,6 +243,31 @@ def _run(cmd: list[str], stdin: str, account: str, max_tokens, timeout: int, out
         data = result.get("structured_output")
         resp.parsed_output = output_format.model_validate(data) if data is not None else None
     return resp
+
+
+def image_block(data: bytes, media_type: str = "image/jpeg") -> dict:
+    """메시지에 넣는 이미지 한 장."""
+    return {"type": "image", "source": {"type": "base64", "media_type": media_type, "data": base64.b64encode(data).decode()}}
+
+
+def ask(folder: Path | None, step: str, *, model: str, content, schema=None, system="", effort: str = "low",
+        max_tokens: int | None = None, timeout: int = 900):
+    """user 메시지 하나(글자, 또는 글자·이미지 블록 목록)로 묻고 토큰 사용량을 <folder>/…/llm_usage.jsonl에
+    남긴다(folder가 None이면 남기지 않는다 - 영상 밖 작업). schema(pydantic 모델)를 주면 검증된 답을, 안 주면
+    글 답을 돌려준다.
+
+    답이 스키마대로 오지 않으면(최대 토큰에서 끊기는 등 structured_output이 빈 경우) ClaudeCLIError -
+    예전엔 호출부마다 비어 있는 parsed_output을 그대로 꺼내다 AttributeError로 죽어서, "LLM이 실패하면
+    결정론적 경로로" 같은 호출부의 대체 처리(except ClaudeCLIError 등)를 건너뛰었다."""
+    resp = parse(model=model, system=system, messages=[{"role": "user", "content": content}],
+                 output_format=schema, effort=effort, max_tokens=max_tokens, timeout=timeout)
+    if folder is not None:
+        log_llm_usage(folder, step, model, resp.usage)
+    if schema is None:
+        return resp.text
+    if resp.parsed_output is None:
+        raise ClaudeCLIError(f"응답을 읽지 못했습니다 (stop_reason={resp.stop_reason})")
+    return resp.parsed_output
 
 
 def call_json(system: str, prompt: str, model: str, timeout: int = 60) -> dict | None:

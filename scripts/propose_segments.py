@@ -19,10 +19,10 @@ from pathlib import Path
 from pydantic import BaseModel
 
 import claude_cli
-from common import load_env, edit_dir, write_json, log_llm_usage
+from common import load_env, edit_dir, write_json
 from split_sentences import load_sentences
 
-MAKER_MODEL = "claude-opus-5-5"   # 전체 강의를 한 번에 읽고 구조를 잡는 판단 - detect_regions.py와 같은 급
+MAKER_MODEL = claude_cli.OPUS   # 전체 강의를 한 번에 읽고 구조를 잡는 판단 - detect_regions.py와 같은 급
 DEFAULT_MIN_MIN = 3.0
 DEFAULT_MAX_MIN = 10.0
 
@@ -163,14 +163,11 @@ def ask_llm(folder: Path, doc: str, n_sents: int) -> list[SegmentPlan] | None:
     msg = doc
     for attempt in range(2):
         try:
-            resp = claude_cli.parse(model=MAKER_MODEL, max_tokens=16000, system=SYSTEM,
-                                         messages=[{"role": "user", "content": msg}],
-                                         output_format=Proposal, effort="high")
+            plans = claude_cli.ask(folder, "propose_segments", model=MAKER_MODEL, max_tokens=16000, system=SYSTEM,
+                                   content=msg, schema=Proposal, effort="high").segments
         except Exception as e:  # noqa: BLE001 - 어떤 실패든 결정론적 분할로 넘어간다
             print(f"LLM 호출 실패: {e}")
             return None
-        log_llm_usage(folder, "propose_segments", MAKER_MODEL, resp.usage)
-        plans = resp.parsed_output.segments
         ends = [p.end_sent for p in plans]
         if plans and ends[-1] != n_sents - 1 and valid_ends(ends, n_sents):
             # 마지막 편이 끝까지 안 갔으면 남은 꼬리(대개 아웃트로)를 마지막 편에 붙인다
@@ -213,12 +210,9 @@ def retitle(folder: Path, seg_texts: list[str]) -> list[str]:
     """분할 화면의 "제목 자동 작성" - 사용자가 편집을 끝낸 경계·대본 기준으로 모든 편의 제목을 다시 짓는다."""
     load_env()
     doc = "\n\n".join(f"=== {n}편 ===\n{t}" for n, t in enumerate(seg_texts, 1))
-    resp = claude_cli.parse(
-        model=TITLE_MODEL, max_tokens=8000, system=TITLE_SYSTEM,
-        messages=[{"role": "user", "content": doc}], output_format=Titles,
-        effort="low")
-    log_llm_usage(folder, "retitle", TITLE_MODEL, resp.usage)
-    by_n = {t.n: t.title.strip().strip('"\'') for t in resp.parsed_output.titles}
+    titles = claude_cli.ask(folder, "retitle", model=TITLE_MODEL, max_tokens=8000, system=TITLE_SYSTEM,
+                            content=doc, schema=Titles)
+    by_n = {t.n: t.title.strip().strip('"\'') for t in titles.titles}
     if len(by_n) != len(seg_texts) or any(not by_n.get(n) for n in range(1, len(seg_texts) + 1)):
         raise ValueError("제목을 일부 편에 대해 받지 못했습니다 - 다시 시도하세요")
     return [by_n[n][:80] for n in range(1, len(seg_texts) + 1)]

@@ -29,14 +29,14 @@ from pydantic import BaseModel, Field
 
 from build_edl import compute_kept_segments
 import claude_cli
-from common import log_llm_usage, write_json
+from common import log_paid_usage, write_json
 import fonts
 import assets_lib
 import audio_level
 from split_intro import BRAND_CONTEXT  # 채널 소개 + "Never" 목록 - 인트로 이미지와 같은 규칙
 
-DECIDE_MODEL = "claude-opus-5-5"
-JUDGE_MODEL = "claude-sonnet-5"   # 만드는 모델(Gemini) ≠ 판정하는 모델 - 자료-화면-삽입.md 6장
+DECIDE_MODEL = claude_cli.OPUS
+JUDGE_MODEL = claude_cli.SONNET   # 만드는 모델(Gemini) ≠ 판정하는 모델 - 자료-화면-삽입.md 6장
 IMAGE_MODEL = "gemini-nano-banana-2.1"   # 10-09 BS183 A/B: 화풍 일관성 좋음, 장당 약 $0.05, 실측 약 30초
 IMAGE_URL = f"https://generativelanguage.googleapis.com/v1beta/models/{IMAGE_MODEL}:generateContent"
 N_IMAGE_CANDIDATES = 3
@@ -641,16 +641,18 @@ class InsertStore:
             if (self.data.get("suggest") or {}).get("adding"):
                 user += ("\n\n이번은 '추가 제안'이다. 위 인서트들은 이미 정해진 것으로 보고 건드리지 않는다. 그 사이 빈 구간 중 가이드 리듬(4장)상 "
                          "비어 있으면 안 되는 곳만 더한다. '넣지 않는 곳'은 계속 비워 두고, 이미 충분하면 빈 배열을 돌려준다.")
-            resp = claude_cli.parse(
-                model=DECIDE_MODEL, max_tokens=32000, system=SUGGEST_SYSTEM_HEAD + "\n=== 인서트 가이드 ===\n" + GUIDE_PATH.read_text(),
-                messages=[{"role": "user", "content": user}], output_format=Suggestions, effort="medium")
-            log_llm_usage(self.folder, "insert_suggest", DECIDE_MODEL, resp.usage)
+            try:
+                got = claude_cli.ask(self.folder, "insert_suggest", model=DECIDE_MODEL, max_tokens=32000,
+                                     system=SUGGEST_SYSTEM_HEAD + "\n=== 인서트 가이드 ===\n" + GUIDE_PATH.read_text(),
+                                     content=user, schema=Suggestions, effort="medium")
+            except claude_cli.ClaudeCLIError:
+                if cancelled():
+                    raise Cancelled()
+                raise
             if cancelled():  # 응답을 받는 동안 중단을 눌렀다 - 결과를 버린다
                 raise Cancelled()
-            if resp.parsed_output is None:
-                raise RuntimeError(f"제안 응답을 읽지 못했습니다 (stop_reason={resp.stop_reason})")
             made = 0
-            for sg in sorted(resp.parsed_output.suggestions, key=lambda x: x.s_from):
+            for sg in sorted(got.suggestions, key=lambda x: x.s_from):
                 a, b = max(0, sg.s_from), min(len(sents) - 1, max(sg.s_from, sg.s_to))
                 dec = sg.model_dump(exclude={"s_from", "s_to"})
                 pool = taken_struct if _is_structure(dec) else taken
@@ -776,12 +778,8 @@ class InsertStore:
                   "- 이미지 모델은 익숙한 물건으로 끌려간다. 장면의 핵심이 '무엇을 무엇처럼'(대체·흉내·비교)이면, scene에서 흉내 내는 대상의 "
                   "이름을 그릴 물건처럼 쓰지 말고(예: 'stick like a spoon' 금지) 실제로 그릴 물건만 구체적으로 묘사하고, must_show에 '무엇이 아닌지'를 적는다\n"
                   "\n=== 인서트 가이드 ===\n" + GUIDE_PATH.read_text())
-        resp = claude_cli.parse(
-            model=DECIDE_MODEL, max_tokens=4000, system=system,
-            messages=[{"role": "user", "content": user}],
-            output_format=InsertDecision, effort="medium")
-        log_llm_usage(self.folder, "insert_decide", DECIDE_MODEL, resp.usage)
-        dec = resp.parsed_output.model_dump()
+        dec = claude_cli.ask(self.folder, "insert_decide", model=DECIDE_MODEL, max_tokens=4000, system=system,
+                             content=user, schema=InsertDecision, effort="medium").model_dump()
         if force_form:
             dec["form"] = force_form
         # 대본에 없는 숫자는 경고 (한국어 숫자 표기 "사십 년대"까지 대조할 수는 없어 막지는 않는다)
@@ -808,12 +806,8 @@ The editor's plan for this insert: layer={dec['layer']}, caption to overlay late
 Suggested kind: {dec.get('image_kind')}  (photo = realistic everyday scene, illustration = concept drawing)"""
         if notes:
             user += f"\n\nThe user reviewed earlier results and asked (must follow):\n{notes}"
-        resp = claude_cli.parse(
-            model=DECIDE_MODEL, max_tokens=3000, system=IMAGE_WRITER_SYSTEM,
-            messages=[{"role": "user", "content": user}],
-            output_format=ImagePrompt, effort="medium")
-        log_llm_usage(self.folder, "insert_image_prompt", DECIDE_MODEL, resp.usage)
-        ip = resp.parsed_output
+        ip = claude_cli.ask(self.folder, "insert_image_prompt", model=DECIDE_MODEL, max_tokens=3000,
+                            system=IMAGE_WRITER_SYSTEM, content=user, schema=ImagePrompt, effort="medium")
         return {"point": ip.point, "image_kind": ip.image_kind, "subject": ip.subject,
                 "scene": f"{ip.subject}. {ip.scene}", "must_show": ip.must_show, "avoid": ip.avoid}
 
@@ -929,14 +923,10 @@ Suggested kind: {dec.get('image_kind')}  (photo = realistic everyday scene, illu
                 im.thumbnail((1024, 1024))
                 buf = io.BytesIO()
                 im.save(buf, "JPEG", quality=85)
-                content += [{"type": "text", "text": f"후보 {k}:"},
-                            {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg",
-                                                         "data": base64.b64encode(buf.getvalue()).decode()}}]
-            resp = claude_cli.parse(
-                model=JUDGE_MODEL, max_tokens=1500, messages=[{"role": "user", "content": content}],
-                output_format=Verdicts, effort="low")
-            log_llm_usage(self.folder, "insert_judge", JUDGE_MODEL, resp.usage)
-            got = {v.index: {"ok": v.ok, "note": v.note} for v in resp.parsed_output.verdicts}
+                content += [{"type": "text", "text": f"후보 {k}:"}, claude_cli.image_block(buf.getvalue())]
+            verdicts = claude_cli.ask(self.folder, "insert_judge", model=JUDGE_MODEL, max_tokens=1500,
+                                      content=content, schema=Verdicts)
+            got = {v.index: {"ok": v.ok, "note": v.note} for v in verdicts.verdicts}
             return [got.get(k, {"ok": True, "note": ""}) for k in range(len(names))]
         except Exception as e:
             print(f"[inserts] judge failed: {e}")
@@ -978,8 +968,8 @@ Suggested kind: {dec.get('image_kind')}  (photo = realistic everyday scene, illu
         cache = REF_FRAME_CACHE / name
         if not cache.exists() or len(list(cache.glob("*.jpg"))) < 6:
             cache.mkdir(parents=True, exist_ok=True)
-            dur = float(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(mp4)],
-                                       capture_output=True, text=True).stdout.strip() or 10)
+            from media import probe_duration
+            dur = probe_duration(mp4, 10.0)
             for k in range(6):
                 subprocess.run(["ffmpeg", "-v", "error", "-y", "-ss", f"{dur * (k + 0.5) / 6:.2f}", "-i", str(mp4), "-frames:v", "1",
                                 "-vf", "scale=640:-2", "-q:v", "4", str(cache / f"{k}.jpg")], check=False)
@@ -1001,14 +991,10 @@ Suggested kind: {dec.get('image_kind')}  (photo = realistic everyday scene, illu
                         "Our look is fixed (warm cream, deep violet, Korean text, calm editorial 2D) - so judge by structure and motion, "
                         "not colors. Avoid cases the catalog warns about for this use (comparison split screens, screen recordings, "
                         "external asset or external model dependence) unless only their prompt structure is useful.")
-                resp = claude_cli.parse(
-                    model=DECIDE_MODEL, max_tokens=3000,
-                    system=[{"type": "text", "text": "You pick motion-graphic references from a curated library.\n\n" + catalog,
-                             "cache_control": {"type": "ephemeral"}}],
-                    messages=[{"role": "user", "content": user}], output_format=RefPicks,
-                    effort="low")
-                log_llm_usage(self.folder, "insert_motion_refs", DECIDE_MODEL, resp.usage)
-                picks = [p.model_dump() for p in resp.parsed_output.picks if p.name in _case_names()][:3]
+                got = claude_cli.ask(self.folder, "insert_motion_refs", model=DECIDE_MODEL, max_tokens=3000,
+                                     system="You pick motion-graphic references from a curated library.\n\n" + catalog,
+                                     content=user, schema=RefPicks)
+                picks = [p.model_dump() for p in got.picks if p.name in _case_names()][:3]
                 missing = [p["name"] for p in picks if not self._ref_available(p["name"])]
                 if missing:  # 이 컴퓨터에 없는 레퍼런스는 고른 것만 그때 받는다 (한 번 받으면 다시 안 받음)
                     self._progress(it, f"고른 레퍼런스 {len(missing)}개를 받는 중…")
@@ -1051,18 +1037,14 @@ Duration D = {dur:.2f} seconds.
 {('User requests (must follow):' + chr(10) + notes) if notes else ''}
 
 {ref_text}"""}]
-        for b in ref_frames:
-            content.append({"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": base64.b64encode(b).decode()}})
+        content += [claude_cli.image_block(b) for b in ref_frames]
         if fix:
             old_html, problems, shots = fix
             old_html = re.sub(r"url\(data:[^)]{200,}\)", "url(data:...)", old_html)[:60000]  # 혹시 내장 데이터가 섞여도 크기 제한
             content.append({"type": "text", "text": f"Your previous version had these problems - fix exactly these and keep the rest:\n{problems}\n\nPrevious HTML:\n```html\n{old_html}\n```\nIts rendered frames:"})
-            for b in shots:
-                content.append({"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": base64.b64encode(b).decode()}})
-        msg = claude_cli.parse(model=DECIDE_MODEL, max_tokens=32000, system=motion_system(),
-                               messages=[{"role": "user", "content": content}], effort="medium")
-        log_llm_usage(self.folder, "insert_motion_html", DECIDE_MODEL, msg.usage)
-        text = msg.text
+            content += [claude_cli.image_block(b) for b in shots]
+        text = claude_cli.ask(self.folder, "insert_motion_html", model=DECIDE_MODEL, max_tokens=32000,
+                              system=motion_system(), content=content, effort="medium")
         m = re.search(r"```html\s*(.*?)```", text, re.S)
         html = (m.group(1) if m else text).strip()
         if "seek" not in html:
@@ -1103,17 +1085,14 @@ Duration D = {dur:.2f} seconds.
 
         frames: list[dict] = []
         for t, b in zip(times, shots):
-            frames += [{"type": "text", "text": f"t={t:.1f}s"},
-                       {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": base64.b64encode(b).decode()}}]
-        r1 = claude_cli.parse(model=JUDGE_MODEL, max_tokens=800, output_format=Reading, effort="low",
-                                   messages=[{"role": "user", "content": [{"type": "text", "text": (
-                                       "These are frames of a short muted motion-graphic clip, in time order. You have no other context. "
-                                       "What message would a viewer take away? What draws the eye first in each frame?")}] + frames}])
-        log_llm_usage(self.folder, "insert_motion_read", JUDGE_MODEL, r1.usage)
-        reading = r1.parsed_output
+            frames += [{"type": "text", "text": f"t={t:.1f}s"}, claude_cli.image_block(b)]
+        reading = claude_cli.ask(self.folder, "insert_motion_read", model=JUDGE_MODEL, max_tokens=800, schema=Reading,
+                                 content=[{"type": "text", "text": (
+                                     "These are frames of a short muted motion-graphic clip, in time order. You have no other context. "
+                                     "What message would a viewer take away? What draws the eye first in each frame?")}] + frames)
         dec = it["decision"]
-        r2 = claude_cli.parse(model=JUDGE_MODEL, max_tokens=1500, output_format=MotionVerdict, effort="low",
-                                   messages=[{"role": "user", "content": [{"type": "text", "text": (
+        v = claude_cli.ask(self.folder, "insert_motion_judge", model=JUDGE_MODEL, max_tokens=1500, schema=MotionVerdict,
+                           content=[{"type": "text", "text": (
             "Frames of a motion-graphic insert for a Korean parenting lecture. Judge strictly:\n"
             f"1) Intended point: {dec.get('scene', '')}\n"
             f"   A viewer who saw only these frames (no subtitles) understood: \"{reading.message}\" (eye goes to: {reading.focal}).\n"
@@ -1122,9 +1101,7 @@ Duration D = {dur:.2f} seconds.
             "3) anything drawn in the bottom 15% of the frame (reserved for subtitles)?\n"
             "4) empty/blank or broken-looking frames, garbled shapes, realistic faces, more than one competing focal point?\n"
             f"5) are these caption lines shown correctly (if any): {dec.get('lines', [])}\n"
-            "ok=true only if all pass.")}] + frames}])
-        log_llm_usage(self.folder, "insert_motion_judge", JUDGE_MODEL, r2.usage)
-        v = r2.parsed_output
+            "ok=true only if all pass.")}] + frames)
         self._set(it, motion_reading=reading.message)
         return v.ok, v.problems
 
@@ -1290,9 +1267,7 @@ Duration D = {dur:.2f} seconds.
 
     def _log_image_cost(self, n: int) -> None:
         try:
-            with open(self.s.edit / "llm_usage.jsonl", "a") as f:
-                f.write(json.dumps({"ts": _now(), "step": "insert_image", "model": IMAGE_MODEL, "images": n,
-                                    "cost_usd": round(0.05 * n, 3)}, ensure_ascii=False) + "\n")
+            log_paid_usage(self.folder, "insert_image", IMAGE_MODEL, 0.05 * n, images=n)
         except OSError:
             pass
 

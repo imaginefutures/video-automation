@@ -16,13 +16,12 @@ Usage:
 from __future__ import annotations
 import argparse
 import statistics
-import subprocess
-import tempfile
 from pathlib import Path
 
 import numpy as np
 
 from common import video_dir, edit_dir, load_transcript, words_only, write_json, source_media
+from media import load_mono
 
 FMIN, FMAX = 70, 400  # Hz: covers mixed adult speaker F0 range
 F0_RESET_RATIO = 1.12  # first-word F0 this far above the speaker's median reads as a restart's pitch reset
@@ -30,20 +29,7 @@ F0_FLAT_RATIO = 1.05
 
 
 def load_audio(folder: Path):
-    """librosa.load hits soundfile directly and can't open an mp4/aac container on its own
-    (confirmed against clean.mp4 - LibsndfileError: Format not recognised), so extract to a
-    WAV first, the same way transcribe.py already does for Scribe."""
-    import librosa
-    media = source_media(folder)
-    with tempfile.TemporaryDirectory() as tmp:
-        wav = Path(tmp) / "audio.wav"
-        subprocess.run(
-            ["ffmpeg", "-y", "-i", str(media), "-map", "0:a:0", "-vn", "-ac", "1", "-ar", "16000",
-             "-c:a", "pcm_s16le", str(wav)],
-            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        )
-        y, sr = librosa.load(str(wav), sr=16000, mono=True)
-    return y, sr
+    return load_mono(source_media(folder))
 
 
 def compute_f0_track(y: np.ndarray, sr: int):

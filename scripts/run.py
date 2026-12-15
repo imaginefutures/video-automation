@@ -60,6 +60,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from common import load_env, ensure_api_keys, ensure_project_python, video_dir, edit_dir, write_json, spawn_logged, PROJECT_ROOT, VIDEO_EDIT_DIR, is_insert_only, mark_insert_only  # noqa: E402
+from media import write_concat_list
 import migrate  # noqa: E402
 
 # ----------------------------------------------------------------------------- R2: 처리 중 진행 화면
@@ -238,7 +239,7 @@ def concat_segments(folder: Path) -> Path | None:
           f"{', '.join(p.name for p in segments)}")
     raw = folder / "raw.mp4"
     filelist = folder / ".concat_list.txt"
-    filelist.write_text("\n".join(f"file '{p.resolve()}'" for p in segments))
+    write_concat_list([p.resolve() for p in segments], filelist)
     try:
         subprocess.run(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(filelist),
                         "-c", "copy", str(raw)], check=True)

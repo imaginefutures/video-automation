@@ -50,7 +50,9 @@ from typing import Literal
 from pydantic import BaseModel
 
 import claude_cli
-from common import load_env, video_dir, edit_dir, load_transcript, words_only, write_json, log_llm_usage
+from common import load_env, video_dir, edit_dir, load_transcript, words_only, write_json
+
+LLM_MODEL = claude_cli.HAIKU
 from audio_map import load_audio_map, true_onset, min_energy_in
 
 SHOW_MIN = 0.12       # below this a gap is articulation, not a pause; Scribe jitter is 50-100ms
@@ -209,12 +211,9 @@ def classify_with_llm(gaps: list[dict], folder: Path) -> dict[int, str]:
     for k in range(0, len(gaps), chunk):
         part = gaps[k:k + chunk]
         lines = [f"[gap {g['id']}] ({g['duration']:.2f}s)\n  앞: …{g['before']}\n  뒤: {g['after']}…" for g in part]
-        resp = claude_cli.parse(
-            model="claude-haiku-4-5-20251001", max_tokens=8000, system=SYSTEM,
-            messages=[{"role": "user", "content": "\n\n".join(lines)}], output_format=GapLabels,
-            effort="low")
-        log_llm_usage(folder, "plan_pauses", "claude-haiku-4-5-20251001", resp.usage)
-        for lab in resp.parsed_output.labels:
+        got = claude_cli.ask(folder, "plan_pauses", model=LLM_MODEL, max_tokens=8000, system=SYSTEM,
+                             content="\n\n".join(lines), schema=GapLabels)
+        for lab in got.labels:
             labels[lab.gap_id] = lab.style
     return labels
 
@@ -246,7 +245,7 @@ def plan(folder: Path, use_llm: bool = True) -> Path:
     if use_llm and todo:
         load_env()
         if claude_cli.available():
-            print(f"classifying {len(todo)} gaps with claude-haiku-4-5 ({len(need) - len(todo)} reused)...")
+            print(f"classifying {len(todo)} gaps with {LLM_MODEL} ({len(need) - len(todo)} reused)...")
             labels.update(classify_with_llm(todo, folder))
         else:
             print("Claude Code not installed - using conservative fallback labels")

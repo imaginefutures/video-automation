@@ -36,13 +36,13 @@ from typing import Literal, Optional
 from pydantic import BaseModel
 
 import claude_cli
-from common import load_env, video_dir, edit_dir, load_transcript, words_only, write_json, log_llm_usage
+from common import load_env, video_dir, edit_dir, load_transcript, words_only, write_json
 from prosody import load_prosody, span_evidence
 from audio_map import load_audio_map, breath_before
 import fewshot
 
-MODEL_STANDARD = "claude-sonnet-5"
-MODEL_ESCALATE = "claude-opus-5-5"
+MODEL_STANDARD = claude_cli.SONNET
+MODEL_ESCALATE = claude_cli.OPUS
 ESCALATE_CONF_BELOW = 0.80
 ALWAYS_ESCALATE_CASES = {"B"}
 MAX_WORKERS = 6
@@ -205,13 +205,8 @@ def build_prompt(words: list[dict], region: dict, audio_evidence: str, fewshot_b
 
 
 def classify_one(model: str, prompt: str, folder: Path) -> RegionClassification:
-    response = claude_cli.parse(
-        model=model, max_tokens=2000, system=CASE_TAXONOMY,
-        messages=[{"role": "user", "content": prompt}], output_format=RegionClassification,
-        effort="low",
-    )
-    log_llm_usage(folder, "classify_region", model, response.usage)
-    return response.parsed_output
+    return claude_cli.ask(folder, "classify_region", model=model, max_tokens=2000, system=CASE_TAXONOMY,
+                          content=prompt, schema=RegionClassification)
 
 
 def classify_with_escalation(prompt: str, folder: Path) -> tuple[RegionClassification, str]:

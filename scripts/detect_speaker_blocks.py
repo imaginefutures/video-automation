@@ -29,7 +29,11 @@ from typing import Literal
 from pydantic import BaseModel
 
 import claude_cli
-from common import load_env, video_dir, edit_dir, load_transcript, words_only, write_json, log_llm_usage
+from common import load_env, video_dir, edit_dir, load_transcript, words_only, write_json
+
+# 화자 블록 줄 분류를 만드는 모델 - 이음새 판정(seam_refine)이 "만든 모델 ≠ 판정 모델"을 고를 때
+# assemble_draft가 이 값을 컷 출처로 적는다. 바꾸면 그쪽도 따라 바뀐다.
+LLM_MODEL = claude_cli.SONNET
 
 MIN_LINES = 3            # a block is a back-and-forth: at least 3 lines, 2 speaker switches
 MAX_LINE_WORDS = 25      # a line longer than this is monologue, not dialogue
@@ -151,11 +155,9 @@ def label_with_llm(primary: str, block: dict, after_lines: list[dict], folder: P
     if after_lines:
         body += "\n\n[블록 이후 — 이미 유지되는 부분, 분류 대상 아님]\n" + "\n".join(
             f"({names.get(ln['speaker'], '화자?')}) {ln['text']}" for ln in after_lines)
-    resp = claude_cli.parse(model="claude-sonnet-5", max_tokens=4000, system=SYSTEM,
-                                 messages=[{"role": "user", "content": body}], output_format=BlockLabels,
-                                 effort="low")
-    log_llm_usage(folder, "detect_speaker_blocks", "claude-sonnet-5", resp.usage)
-    roles = {l.line_id: l.role for l in resp.parsed_output.lines}
+    labels = claude_cli.ask(folder, "detect_speaker_blocks", model=LLM_MODEL, max_tokens=4000, system=SYSTEM,
+                            content=body, schema=BlockLabels)
+    roles = {l.line_id: l.role for l in labels.lines}
     for ln in block["lines"]:
         ln["role"] = roles.get(ln["id"], "DIRECTION")
         ln["proposed"] = "delete" if ln["role"] in ("DIRECTION", "ATTEMPT") else "keep"

@@ -16,9 +16,9 @@ from __future__ import annotations
 
 from pydantic import BaseModel, ValidationError
 
-from claude_cli import call_json
+from claude_cli import SONNET, call_json
 
-MODEL = "claude-sonnet-5"
+MODEL = SONNET
 MAX_MATCHES = 20
 
 

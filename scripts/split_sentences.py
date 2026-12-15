@@ -18,10 +18,10 @@ from __future__ import annotations
 import argparse
 import json
 import re
-import subprocess
 from pathlib import Path
 
 from common import edit_dir, words_only, write_json, load_transcript
+from media import probe_duration
 
 SRT_NAME = "source.srt"
 END_PUNCT_RE = re.compile(r"[.?!…。]['\"”’)\]]*$")
@@ -33,9 +33,7 @@ MAX_SENTENCE_SEC = 30.0     # 끝없이 이어지는 문장은 이 길이 근처
 
 
 def media_duration(path: Path) -> float:
-    out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0",
-                          str(path)], capture_output=True, text=True, check=True).stdout
-    return float(out.strip())
+    return probe_duration(path)
 
 
 # --------------------------------------------------------------------------------- SRT

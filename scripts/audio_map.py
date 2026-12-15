@@ -14,13 +14,13 @@ Usage:
 """
 from __future__ import annotations
 import argparse
-import subprocess
-import tempfile
 from pathlib import Path
 
 import numpy as np
 
 from common import video_dir, edit_dir, write_json, source_media
+from media import load_mono
+from build_edl import BOUNDARY_PAD_SEC
 
 SR = 16000
 HOP_SEC = 0.01          # 10ms frames - fine enough for an 80ms snap search window
@@ -31,18 +31,7 @@ VOICED_ZCR_MAX = 0.15   # frames with zero-crossing rate above this read as brea
 
 
 def load_audio(folder: Path):
-    """Same extraction path as prosody.py (librosa can't open the mp4 container directly)."""
-    import librosa
-    media = source_media(folder)
-    with tempfile.TemporaryDirectory() as tmp:
-        wav = Path(tmp) / "audio.wav"
-        subprocess.run(
-            ["ffmpeg", "-y", "-i", str(media), "-map", "0:a:0", "-vn", "-ac", "1", "-ar", str(SR),
-             "-c:a", "pcm_s16le", str(wav)],
-            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        )
-        y, sr = librosa.load(str(wav), sr=SR, mono=True)
-    return y, sr
+    return load_mono(source_media(folder), SR)
 
 
 def compute_frames(y: np.ndarray, sr: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -243,7 +232,7 @@ def breath_before(amap: dict | None, t: float, window_sec: float = 1.2) -> dict 
 # audio actually went quiet, so up to 15ms of real (if flagged) sound routinely survived the
 # cut on both edges. See docs/결정-이력.md 09-29 항목.
 
-PAD_SEC = 0.015          # flat safety margin fallback - must match build_edl.BOUNDARY_PAD_SEC
+PAD_SEC = BOUNDARY_PAD_SEC  # flat safety margin fallback - 컷 경계 여백과 같은 값
 GAP_SEARCH_EPS = 0.05
 QUIET_MARGIN_DB = 15.0    # 잠정값, BS145 실측 기반 - docs/기획/06 정식 보정 전까지 사용
 

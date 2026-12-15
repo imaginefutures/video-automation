@@ -37,13 +37,14 @@ import json
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import Literal, Optional
+from typing import Literal
 
 from pydantic import BaseModel
 
 import claude_cli
 from common import (load_env, video_dir, edit_dir, load_transcript, words_only, write_json, source_media, norm,
-                    trace_to_ng_indices, apply_flag_to_ng, log_llm_usage)
+                    trace_to_ng_indices, apply_flag_to_ng)
+from media import probe_duration, write_concat_list
 import audio_map as am
 from plan_pauses import PRESETS
 from transcribe import call_scribe
@@ -191,20 +192,18 @@ def judge_batch(model: str, items: list[dict], folder: Path) -> dict[tuple[int, 
     out: dict[tuple[int, str], AltJudgment] = {}
     for k in range(0, len(items), JUDGE_BATCH):
         part = items[k:k + JUDGE_BATCH]
-        resp = claude_cli.parse(model=model, max_tokens=8000, system=JUDGE_SYSTEM,
-                                     messages=[{"role": "user", "content": build_judge_prompt(part)}],
-                                     output_format=AltJudgments, effort="low")
-        log_llm_usage(folder, "seam_refine_judge", model, resp.usage)
-        for j in resp.parsed_output.judgments:
+        got = claude_cli.ask(folder, "seam_refine_judge", model=model, max_tokens=8000, system=JUDGE_SYSTEM,
+                             content=build_judge_prompt(part), schema=AltJudgments)
+        for j in got.judgments:
             out[(j.cut_id, j.alt)] = j
     return out
 
 
-JUDGE_FOR = {"claude-sonnet-5": "claude-opus-5-5", "claude-opus-5-5": "claude-sonnet-5"}
+JUDGE_FOR = {claude_cli.SONNET: claude_cli.OPUS, claude_cli.OPUS: claude_cli.SONNET}
 
 
 def judge_model_for(made_by: str) -> str:
-    return JUDGE_FOR.get(made_by, "claude-sonnet-5")
+    return JUDGE_FOR.get(made_by, claude_cli.SONNET)
 
 
 # --------------------------------------------------------------------------------- G2 재전사
@@ -264,16 +263,14 @@ def g2_check(media: Path, selections: list[dict], api_key: str) -> dict:
         cursor = 0.0
         lines = []
         for i, ci in enumerate(clips_info):
-            dur = float(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
-                                        "-of", "csv=p=0", str(ci["clip"])],
-                                       capture_output=True, text=True).stdout.strip() or 0)
+            dur = probe_duration(ci["clip"], 0.0)
             offsets.append((ci["id"], cursor, cursor + dur, ci["expected"]))
-            lines.append(f"file '{ci['clip']}'")
+            lines.append(ci["clip"])
             cursor += dur
             if i < len(clips_info) - 1:
-                lines.append(f"file '{silence}'")
+                lines.append(silence)
                 cursor += gap_sec
-        filelist.write_text("\n".join(lines))
+        write_concat_list(lines, filelist)
 
         combined = tmp / "combined.wav"
         subprocess.run(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(filelist),

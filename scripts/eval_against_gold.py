@@ -48,7 +48,7 @@ from pydantic import BaseModel
 import claude_cli
 from common import load_env, video_dir, edit_dir, load_transcript, words_only, write_json, norm
 
-FN_JUDGE_MODEL = "claude-sonnet-5"
+FN_JUDGE_MODEL = claude_cli.SONNET
 FN_JUDGE_BATCH = 20
 
 
@@ -236,10 +236,9 @@ def classify_fn_spans(fn_spans: list[dict], words: list[dict], opcodes, gold_fin
     out: dict[int, FNVerdict] = {}
     for k in range(0, len(items), FN_JUDGE_BATCH):
         part = items[k:k + FN_JUDGE_BATCH]
-        resp = claude_cli.parse(model=FN_JUDGE_MODEL, max_tokens=6000, system=FN_JUDGE_SYSTEM,
-                                     messages=[{"role": "user", "content": build_fn_prompt(part)}],
-                                     output_format=FNVerdicts, effort="low")
-        for v in resp.parsed_output.verdicts:
+        got = claude_cli.ask(None, "eval_fn_judge", model=FN_JUDGE_MODEL, max_tokens=6000, system=FN_JUDGE_SYSTEM,
+                             content=build_fn_prompt(part), schema=FNVerdicts)
+        for v in got.verdicts:
             out[v.fn_id] = v
     return out
 

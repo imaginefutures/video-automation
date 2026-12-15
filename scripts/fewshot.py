@@ -20,25 +20,17 @@ few-shot만 남는다). 최소 표본(SIM_MIN 이상 유사) 없이 아무 예�
 from __future__ import annotations
 import difflib
 import json
-import os
-import getpass
 from pathlib import Path
 
-from common import norm
+from common import norm, user_data_dir, user_id
 
 SIM_MIN = 0.35       # 이 밑이면 "비슷한 사례 없음" - 억지로 안 채움
 MAX_EXAMPLES = 3
 DIRECTION_KEY = "user_action"  # "cut" | "keep" - 반대 방향 최소 1개 보장에 씀
 
 
-def user_id() -> str:
-    return os.environ.get("VIDEO_CUT_USER") or getpass.getuser()
-
-
 def cases_path() -> Path:
-    d = Path.home() / ".video-cut" / "cases"
-    d.mkdir(parents=True, exist_ok=True)
-    return d / f"{user_id()}.jsonl"
+    return user_data_dir("cases") / f"{user_id()}.jsonl"
 
 
 def append_case(case: dict) -> None:

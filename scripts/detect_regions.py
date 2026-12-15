@@ -31,10 +31,10 @@ from typing import Literal, Optional
 from pydantic import BaseModel
 
 import claude_cli
-from common import load_env, video_dir, edit_dir, load_transcript, words_only, write_json, norm, log_llm_usage
+from common import load_env, video_dir, edit_dir, load_transcript, words_only, write_json, norm
 from detect_speaker_blocks import split_lines
 
-LLM_MODEL = "claude-opus-5-5"   # PD_MODEL(global_review.py)과 같은 규모의 판단
+LLM_MODEL = claude_cli.OPUS   # PD_MODEL(global_review.py)과 같은 규모의 판단
 FRAGMENT_WINDOW = 3              # 로컬 힌트: 이 단어 수 안의 중복만 "이미 확실"로 본다
 CHUNK_WORDS = 800                # 2026-09-30: 전체를 한 번에(2500단어) 보여주면 눈에 띄는 몇 개만
                                   # 찾고 끝내는 경향이 실측됨(BS145 spot-check: 6건) - 청크당
@@ -187,11 +187,8 @@ def build_document_view(chunk_lines_: list[dict], covered: set[int], block_cover
 
 
 def llm_scan(doc_view: str, folder: Path) -> list[RegionFlag]:
-    resp = claude_cli.parse(model=LLM_MODEL, max_tokens=8000, system=SYSTEM,
-                                 messages=[{"role": "user", "content": doc_view}],
-                                 output_format=RegionScan, effort="high")
-    log_llm_usage(folder, "detect_regions", LLM_MODEL, resp.usage)
-    return resp.parsed_output.regions
+    return claude_cli.ask(folder, "detect_regions", model=LLM_MODEL, max_tokens=8000, system=SYSTEM,
+                          content=doc_view, schema=RegionScan, effort="high").regions
 
 
 # --------------------------------------------------------------------------------- main

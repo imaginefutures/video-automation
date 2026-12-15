@@ -34,11 +34,11 @@ from pydantic import BaseModel
 
 import claude_cli
 from common import (load_env, video_dir, edit_dir, load_transcript, words_only, write_json,
-                    trace_to_ng_indices, apply_flag_to_ng, log_llm_usage)
+                    trace_to_ng_indices, apply_flag_to_ng)
 
-PD_MODEL = "claude-opus-5-5"
-VIEWER_MODEL = "claude-fable-5-1"
-VIEWER_FALLBACK_MODEL = "claude-sonnet-5"
+PD_MODEL = claude_cli.OPUS
+VIEWER_MODEL = claude_cli.FABLE
+VIEWER_FALLBACK_MODEL = claude_cli.SONNET
 HERE = Path(__file__).resolve().parent
 
 
@@ -166,11 +166,8 @@ missed_cut으로 다시 보고하지 마라** - 이미 처리 중이다.
 
 
 def pd_review(pd_view: str, folder: Path) -> list[PDFinding]:
-    resp = claude_cli.parse(model=PD_MODEL, max_tokens=6000, system=PD_SYSTEM,
-                                 messages=[{"role": "user", "content": pd_view}],
-                                 output_format=PDReview, effort="low")
-    log_llm_usage(folder, "global_review_pd", PD_MODEL, resp.usage)
-    return resp.parsed_output.findings
+    return claude_cli.ask(folder, "global_review_pd", model=PD_MODEL, max_tokens=6000, system=PD_SYSTEM,
+                          content=pd_view, schema=PDReview).findings
 
 
 # 2026-10-01 (docs/기획/03-두-관점-평가.md 4장 "없음|repetition" 행): 시청자만 repetition을
@@ -208,17 +205,15 @@ def recheck_repetitions(words: list[dict], repetition_vfs: list["ViewerFinding"]
         seg_ranges.append((seg["wi_start"], seg["wi_end"]))
     if not blocks:
         return []
-    resp = claude_cli.parse(model=PD_MODEL, max_tokens=3000, system=REPETITION_RECHECK_SYSTEM,
-                                 messages=[{"role": "user", "content": "\n\n".join(blocks)}],
-                                 output_format=PDReview, effort="low")
-    log_llm_usage(folder, "global_review_repetition_recheck", PD_MODEL, resp.usage)
+    review = claude_cli.ask(folder, "global_review_repetition_recheck", model=PD_MODEL, max_tokens=3000,
+                            system=REPETITION_RECHECK_SYSTEM, content="\n\n".join(blocks), schema=PDReview)
     # 안전망: 10-01 BS167 실측 - "구간 그대로 채워라"는 예전 지시가 92단어짜리 세그먼트 전체를
     # 삭제시켜 정밀도를 0.70대->0.54로 떨어뜨린 실제 버그였다. 프롬프트를 고쳤어도(위) 모델이
     # 그래도 구간 경계를 벗어난 큰 범위를 답하면 - 추측해서 자르느니 그냥 버린다(놓치는 게
     # 조용히 과하게 자르는 것보다 안전, 최대 삭제 방침과도 안 어긋남 - 다음 영상에서 다시 걸릴
     # 기회가 있다).
     out = []
-    for f in resp.parsed_output.findings:
+    for f in review.findings:
         if f.wi_start is None or f.wi_end is None:
             continue
         if not any(s <= f.wi_start and f.wi_end <= e for s, e in seg_ranges):
@@ -263,19 +258,14 @@ quote(짧은 인용), reason(한 문장), severity. 마지막에 overall(flow 1-
 
 
 def viewer_review(viewer_view: str, folder: Path) -> tuple[ViewerReview, str]:
-    model = VIEWER_MODEL
+    def call(model: str) -> ViewerReview:
+        return claude_cli.ask(folder, "global_review_viewer", model=model, max_tokens=4000, system=VIEWER_SYSTEM,
+                              content=viewer_view, schema=ViewerReview)
     try:
-        resp = claude_cli.parse(model=model, max_tokens=4000, system=VIEWER_SYSTEM,
-                                     messages=[{"role": "user", "content": viewer_view}],
-                                     output_format=ViewerReview, effort="low")
+        return call(VIEWER_MODEL), VIEWER_MODEL
     except Exception as e:
         print(f"  {VIEWER_MODEL} 호출 실패({e}) - {VIEWER_FALLBACK_MODEL}로 대체")
-        model = VIEWER_FALLBACK_MODEL
-        resp = claude_cli.parse(model=model, max_tokens=4000, system=VIEWER_SYSTEM,
-                                     messages=[{"role": "user", "content": viewer_view}],
-                                     output_format=ViewerReview, effort="low")
-    log_llm_usage(folder, "global_review_viewer", model, resp.usage)
-    return resp.parsed_output, model
+        return call(VIEWER_FALLBACK_MODEL), VIEWER_FALLBACK_MODEL
 
 
 # --------------------------------------------------------------------------------- 한 라운드

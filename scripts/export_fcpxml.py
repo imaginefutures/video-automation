@@ -165,9 +165,8 @@ def build_inserts_xml(inserts: list[dict], clock: RationalClock, kept_segments: 
                     f'role="{escape(ins["role"])}" name="{escape(ins["name"])}"/>')
             elif f.suffix.lower() in (".mp4", ".mov"):
                 # motion inserts are rendered at the sequence frame rate (inserts.py FPS_*), video only
-                import subprocess
-                secs = float(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(f)],
-                                            capture_output=True, text=True).stdout.strip() or 0)
+                from media import probe_duration
+                secs = probe_duration(f, 0.0)
                 media_frames = max(1, clock.frames(secs))
                 resources.append(f'<asset id="{ref}" name="{escape(f.stem)}" start="0s" duration="{clock.time_str_frames(media_frames)}" hasVideo="1" '
                                  f'format="vautofmt1" videoSources="1"><media-rep kind="original-media" src="{escape(src)}"/></asset>')

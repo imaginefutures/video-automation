@@ -13,6 +13,8 @@ import argparse
 import json
 import subprocess
 import tempfile
+
+from media import write_concat_list
 from pathlib import Path
 
 FADE = 0.03
@@ -43,8 +45,7 @@ def render(edl_path: Path, source: Path, out: Path, height: int = 720, software:
             parts.append(part)
             print(f"  segment {i + 1}/{len(segments)} ({dur:.1f}s)", flush=True)
 
-        concat_list = tmpdir / "list.txt"
-        concat_list.write_text("".join(f"file '{p}'\n" for p in parts))
+        concat_list = write_concat_list(parts, tmpdir / "list.txt")
         subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "concat", "-safe", "0",
                         "-i", str(concat_list), "-c", "copy", "-movflags", "+faststart", str(out)], check=True)
     total = sum(s["source_end"] - s["source_start"] for s in segments)

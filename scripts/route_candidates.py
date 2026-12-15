@@ -28,7 +28,7 @@ import argparse
 import json
 from pathlib import Path
 
-from common import load_transcript, words_only, norm
+from common import load_transcript, words_only, norm, write_json
 
 # 2026-10-01: 사용자가 기존 테스트 영상 여러 편에서 반복 확인한 패턴 - 삭제 구간(wi_end) 바로
 # 다음에 접속사로 시작하는 새 문장이 오면, 그 접속사까지 삭제 범위에 같이 먹히는 경우가 있었다.
@@ -160,7 +160,7 @@ def main() -> None:
             print(f"    {r['deleted_text'][:70]}")
 
     out_path = args.out or args.classified.with_name(args.classified.stem.replace("_classified", "") + "_routed.json")
-    out_path.write_text(json.dumps(routed, ensure_ascii=False, indent=2))
+    write_json(out_path, routed)  # ng.json이면 스키마 버전도 남긴다
     print(f"\nwrote {out_path}")
 
 

@@ -27,10 +27,10 @@ from pathlib import Path
 from pydantic import BaseModel
 
 import claude_cli
-from common import edit_dir, load_env, log_llm_usage, write_json
+from common import edit_dir, load_env, write_json
 
 IMAGE_MODEL = "gemini-3.1-flash-image"   # Nano Banana 2 - 1K 한 장 약 $0.067 (10-08)
-PROMPT_MODEL = "claude-opus-5-5"   # 대본을 읽고 핵심을 집어내는 판단 - sonnet은 모호한 상징(톱니·원)으로 흘렀다 (10-08)
+PROMPT_MODEL = claude_cli.OPUS   # 대본을 읽고 핵심을 집어내는 판단 - sonnet은 모호한 상징(톱니·원)으로 흘렀다 (10-08)
 N_CANDIDATES = 4
 GEMINI_URL = f"https://generativelanguage.googleapis.com/v1beta/models/{IMAGE_MODEL}:generateContent"
 FILE_RE = re.compile(r"^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}-[0-9]\.(png|jpg)$")
@@ -131,13 +131,10 @@ def image_file(folder: Path, name: str) -> Path:
 
 
 def scene_prompts(folder: Path, title: str, text: str, hint: str = "") -> tuple[str, list[Scene]]:
-    resp = claude_cli.parse(
-        model=PROMPT_MODEL, max_tokens=3000, system=PROMPT_SYSTEM,
-        messages=[{"role": "user", "content": f"제목: {title}\n\n대본:\n{text[:12000]}"
-                   + (f"\n\n사용자 추가 지시 (장면 구상에 우선 반영): {hint}" if hint else "")}],
-        output_format=Concepts, effort="medium")
-    log_llm_usage(folder, "split_intro", PROMPT_MODEL, resp.usage)
-    out = resp.parsed_output
+    out = claude_cli.ask(folder, "split_intro", model=PROMPT_MODEL, max_tokens=3000, system=PROMPT_SYSTEM,
+                         content=f"제목: {title}\n\n대본:\n{text[:12000]}"
+                         + (f"\n\n사용자 추가 지시 (장면 구상에 우선 반영): {hint}" if hint else ""),
+                         schema=Concepts, effort="medium")
     scenes = [sc for sc in out.scenes if sc.prompt.strip()][:N_CANDIDATES]
     if not scenes:
         raise ValueError("장면 구상을 받지 못했습니다 - 다시 시도하세요")

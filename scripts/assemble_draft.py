@@ -23,6 +23,7 @@ import json
 from pathlib import Path
 
 from common import video_dir, edit_dir, load_transcript, words_only, write_json
+from detect_speaker_blocks import LLM_MODEL as SPEAKER_BLOCK_MODEL
 
 
 def from_ng(ng_items: list[dict]) -> list[dict]:
@@ -44,7 +45,7 @@ def from_ng(ng_items: list[dict]) -> list[dict]:
 
 
 def from_speaker_blocks(blocks_doc: dict) -> list[dict]:
-    made_by = "claude-sonnet-5" if blocks_doc.get("llm_labeled") else "deterministic"
+    made_by = SPEAKER_BLOCK_MODEL if blocks_doc.get("llm_labeled") else "deterministic"
     out = []
     for b in blocks_doc.get("blocks", []):
         for ln in b["lines"]:

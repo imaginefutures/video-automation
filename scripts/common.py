@@ -471,6 +471,16 @@ def log_llm_usage(folder: Path, step_label: str, model: str, usage) -> None:
         "cost_usd": 0,
         "billing": "claude_code",
     }
+    _append_usage(folder, row)
+
+
+def log_paid_usage(folder: Path, step_label: str, model: str, cost_usd: float, **extra) -> None:
+    """유료 API(Gemini 이미지 등) 호출을 같은 llm_usage.jsonl에 남긴다 - 영수증의 처리 비용 추정에 쌓인다."""
+    _append_usage(folder, {"at": datetime.now().isoformat(timespec="seconds"), "step": step_label, "model": model,
+                           **extra, "cost_usd": round(cost_usd, 3)})
+
+
+def _append_usage(folder: Path, row: dict) -> None:
     with (edit_dir(folder) / "llm_usage.jsonl").open("a") as f:
         f.write(json.dumps(row, ensure_ascii=False) + "\n")
 

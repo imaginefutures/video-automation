@@ -16,12 +16,12 @@ from typing import Literal
 from pydantic import BaseModel
 
 import claude_cli
-from common import load_env, edit_dir, write_json, log_llm_usage
+from common import load_env, edit_dir, write_json
 from split_sentences import load_sentences
 
 # propose_segments.MAKER_MODEL(opus)과 다른 모델. seam_refine.JUDGE_FOR를 가져다 쓰지 않는 건 분할이
 # 컷편집 파이프라인 코드에 묶이지 않게 하기 위함 (두 작업은 완전히 분리)
-JUDGE_MODEL = "claude-sonnet-5"
+JUDGE_MODEL = claude_cli.SONNET
 
 
 class Issue(BaseModel):
@@ -78,15 +78,13 @@ def check(folder: Path) -> Path:
 
     print(f"완결성 검사: {len(segs)}편 ({JUDGE_MODEL})")
     try:
-        resp = claude_cli.parse(model=JUDGE_MODEL, max_tokens=16000, system=SYSTEM,
-                                     messages=[{"role": "user", "content": build_doc(segs, sents)}],
-                                     output_format=Checks, effort="medium")
+        checks = claude_cli.ask(folder, "check_standalone", model=JUDGE_MODEL, max_tokens=16000, system=SYSTEM,
+                                content=build_doc(segs, sents), schema=Checks, effort="medium")
     except Exception as e:  # noqa: BLE001 - 검사는 보조 정보라 실패해도 분할 화면은 연다
         print(f"완결성 검사 실패 - 경고 없이 진행: {e}")
         return path
-    log_llm_usage(folder, "check_standalone", JUDGE_MODEL, resp.usage)
 
-    by_n = {c.n: c for c in resp.parsed_output.segments}
+    by_n = {c.n: c for c in checks.segments}
     for seg in segs:
         c = by_n.get(seg["n"])
         seg["check"] = ({"verdict": c.verdict, "issues": [i.model_dump() for i in c.issues]}
