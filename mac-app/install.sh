@@ -23,8 +23,17 @@ npx electron-builder --mac dir --config.extraMetadata.videoCutRepo="$REPO" >/dev
 APP="$(ls -d release/mac*/"$NAME.app" | head -1)"
 [ -d "$APP" ] || { echo "앱을 만들지 못했어요"; exit 1; }
 
-# 켜져 있는 앱은 서버를 끄지 않게 창만 닫는다(새 앱이 같은 서버를 이어서 쓴다)
-pkill -f "$DEST/$NAME.app/Contents/MacOS/" 2>/dev/null || true
+# 켜져 있는 앱을 끄고(⌘Q와 같다: 서버도 끄고, 영상 처리 중이면 앱이 묻는다) 다 꺼진 뒤에 바꾼다
+RUNNING="$DEST/$NAME.app/Contents/MacOS/$NAME"
+if pgrep -f "$RUNNING" >/dev/null; then
+  pkill -f "$RUNNING" || true
+  for _ in $(seq 1 120); do pgrep -f "$RUNNING" >/dev/null || break; sleep 0.5; done
+  if pgrep -f "$RUNNING" >/dev/null; then
+    rm -rf release
+    echo "켜져 있는 $NAME 앱이 꺼지지 않았어요(영상 처리 중이면 끌지 묻는 창이 떠 있어요) - 앱을 끈 뒤 다시 실행해 주세요"
+    exit 1
+  fi
+fi
 mkdir -p "$DEST"
 rm -rf "$DEST/$NAME.app"
 cp -R "$APP" "$DEST/"
